@@ -3,20 +3,24 @@
 //     [--tool-dir <dir>]... [--other-worktree <dir>]... [--mask <NAME>]... [--env <NAME>]...
 //     -- <command...>
 // agent-sandbox probe [--json] <the same options, no command>
+// agent-sandbox scan --transcripts <dir> --allowed <dir>...
 //
 // `run` exits with the command's own code, or 125 with one line on stderr when the launcher
 // itself fails: a bad option, or a sandbox that does not start. `probe` prints one line per route
 // and a count, or with `--json` one JSON object, and exits 2 when it or any of its checks could
 // not run (a bad option, a configuration it cannot trust, a sandbox that does not start, a run
-// folder it cannot write, a check that timed out), else 1 when a route leaks, else 0.
+// folder it cannot write, a check that timed out), else 1 when a route leaks, else 0. `scan`
+// prints its report as JSON and exits 0 when it found nothing, 1 when it found a violation, and 2
+// when it cannot scan (a bad option, a transcript folder that does not exist).
 
-import { mkdirSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { parseArgs } from "node:util";
 import { commandEnv, envProblems, runFolders } from "./env.ts";
 import { PROFILES, slotProblems, type Built, type Slots } from "./profiles.ts";
 import { jsonReport, probe, PROBE_CANNOT, probeExit, textReport, type ProbeOutcome } from "./probe.ts";
 import { runInherited, start, stop } from "./sandbox.ts";
+import { scanTranscripts } from "./scan.ts";
 import { quoteAll } from "./shell.ts";
 
 export const LAUNCHER_FAILED = 125;
@@ -148,15 +152,39 @@ async function probeCommand(args: string[]): Promise<number> {
   return probeExit(outcome);
 }
 
+/** The scan's exit code and what it prints: the report on stdout, or a problem on stderr. */
+export function scanCommand(args: string[]): { code: number; stdout: string; stderr: string } {
+  let values;
+  try {
+    ({ values } = parseArgs({ args, options: { transcripts: { type: "string" }, allowed: { type: "string", multiple: true } }, strict: true }));
+  } catch (error) {
+    return { code: PROBE_CANNOT, stdout: "", stderr: `agent-sandbox scan: ${error instanceof Error ? error.message : String(error)}` };
+  }
+  const folder = values.transcripts;
+  if (folder === undefined) return { code: PROBE_CANNOT, stdout: "", stderr: "agent-sandbox scan: --transcripts is required" };
+  if (!existsSync(folder) || !statSync(folder).isDirectory()) {
+    return { code: PROBE_CANNOT, stdout: "", stderr: `agent-sandbox scan: --transcripts ${folder} is not a folder` };
+  }
+  const report = scanTranscripts(folder, values.allowed ?? []);
+  return { code: report.ok ? 0 : 1, stdout: JSON.stringify(report, null, 2), stderr: "" };
+}
+
 const USAGE = [
   "usage: agent-sandbox run --profile <name> --checkout <dir> --run-dir <dir> [options] -- <command...>",
   "       agent-sandbox probe [--json] --profile <name> --checkout <dir> --run-dir <dir> [options]",
+  "       agent-sandbox scan --transcripts <dir> --allowed <dir>...",
 ].join("\n");
 
 export async function main(argv: string[]): Promise<number> {
   const [verb, ...rest] = argv;
   if (verb === "run") return run(rest);
   if (verb === "probe") return probeCommand(rest);
+  if (verb === "scan") {
+    const { code, stdout, stderr } = scanCommand(rest);
+    if (stdout !== "") console.log(stdout);
+    if (stderr !== "") console.error(stderr);
+    return code;
+  }
   console.error(USAGE);
   return LAUNCHER_FAILED;
 }
