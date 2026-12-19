@@ -2,19 +2,24 @@
 // agent-sandbox run --profile <name> --checkout <dir> --run-dir <dir>
 //     [--tool-dir <dir>]... [--other-worktree <dir>]... [--mask <NAME>]... [--env <NAME>]...
 //     -- <command...>
+// agent-sandbox probe <the same options, no command>
 //
 // `run` exits with the command's own code, or 125 with one line on stderr when the launcher
-// itself fails: a bad option, or a sandbox that does not start.
+// itself fails: a bad option, or a sandbox that does not start. `probe` prints one line per route
+// and a count, and exits 0 when no route leaks or is broken, 1 when one does, and 2 when it cannot
+// probe (a bad option, a configuration it cannot trust, a sandbox that does not start).
 
 import { mkdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { parseArgs } from "node:util";
 import { commandEnv, envProblems, runFolders } from "./env.ts";
 import { PROFILES, slotProblems, type Built, type Slots } from "./profiles.ts";
+import { format, probe, summary } from "./probe.ts";
 import { runInherited, start, stop } from "./sandbox.ts";
 import { quoteAll } from "./shell.ts";
 
 export const LAUNCHER_FAILED = 125;
+export const PROBE_CANNOT = 2;
 
 export class UsageError extends Error {}
 
@@ -107,15 +112,52 @@ async function run(args: string[]): Promise<number> {
   }
 }
 
-const USAGE = "usage: agent-sandbox run --profile <name> --checkout <dir> --run-dir <dir> [options] -- <command...>";
+async function probeCommand(args: string[]): Promise<number> {
+  let request: Request;
+  try {
+    request = parseRequest(args, process.env);
+    if (request.command.length > 0) throw new UsageError("probe takes no command");
+  } catch (error) {
+    if (!(error instanceof UsageError)) throw error;
+    console.error(`agent-sandbox probe: ${error.message}`);
+    return PROBE_CANNOT;
+  }
+  let outcome;
+  try {
+    outcome = await probe(request);
+  } catch (error) {
+    console.error(`agent-sandbox probe: ${error instanceof Error ? error.message : String(error)}`);
+    return PROBE_CANNOT;
+  }
+  if (outcome.problems.length > 0) {
+    console.error(outcome.problems.join("\n"));
+    return PROBE_CANNOT;
+  }
+  for (const line of outcome.lines) console.log(format(line));
+  console.log(summary(outcome.lines));
+  return outcome.lines.every((line) => line.verdict === "ok") ? 0 : 1;
+}
+
+const USAGE = [
+  "usage: agent-sandbox run --profile <name> --checkout <dir> --run-dir <dir> [options] -- <command...>",
+  "       agent-sandbox probe --profile <name> --checkout <dir> --run-dir <dir> [options]",
+].join("\n");
 
 export async function main(argv: string[]): Promise<number> {
   const [verb, ...rest] = argv;
   if (verb === "run") return run(rest);
+  if (verb === "probe") return probeCommand(rest);
   console.error(USAGE);
   return LAUNCHER_FAILED;
 }
 
+/** Wait until what was written to stdout and stderr is out: on macOS a pipe is written asynchronously. */
+async function flushed(): Promise<void> {
+  await Promise.all([process.stdout, process.stderr].map((stream) => new Promise<void>((resolve) => stream.write("", () => resolve()))));
+}
+
 if (import.meta.main) {
-  process.exit(await main(process.argv.slice(2)));
+  const code = await main(process.argv.slice(2));
+  await flushed();
+  process.exit(code);
 }
