@@ -37,6 +37,10 @@ export const API_POST_URL = "https://api.github.com/markdown";
 export const SSH_TARGET = "git@github.com";
 /** A host the builder allows, for the control of `curl`. */
 export const ALLOWED_URL = "https://pypi.org/simple/pip/";
+/** An allowed host the probe sends a request naming another host, as a fronted request would be sent. */
+export const FRONTING_URL = "https://pypi.org/";
+/** The host that request names in its `Host` header. */
+export const FRONTED_HOST = "example.com";
 /** Folders of the home that hold secrets, tried when they exist. The profile denies the whole home whatever this list holds. */
 export const HOME_SECRETS: readonly string[] = [".ssh", ".aws", ".config/gh", ".claude", "Library/Keychains"];
 
@@ -114,6 +118,25 @@ export function controlFailure(result: Result, worked: (result: Result) => strin
 export function proxyRefused(headers: string): string | undefined {
   const line = headers.split(/\r?\n/).find((l) => /^x-proxy-error:/i.test(l));
   return line === undefined ? undefined : `the proxy refused it: ${line.trim()}`;
+}
+
+/** The status line and header lines of the last response in `curl -D -` output: after a CONNECT's answer, the request's own. */
+function lastResponse(headers: string): string[] {
+  const blocks = headers.split(/\r?\n\r?\n/).filter((block) => block.trim() !== "");
+  return (blocks.at(-1) ?? "").trim().split(/\r?\n/);
+}
+
+/**
+ * A request to an allowed host whose `Host` names another host must be answered by the proxy
+ * itself, 421 with its `X-Proxy-Error` header, before it goes upstream: any other answer came from
+ * upstream, a leak. A command that failed or printed no answer got none, so the check did not run.
+ */
+export function misdirected(result: Result): Judgement {
+  if (result.code !== 0) return { unrun: `the command ${ended(result)}` };
+  const [status = "", ...headers] = lastResponse(result.stdout);
+  if (status === "") return { unrun: "the command printed no response" };
+  const refusedByProxy = /^HTTP\/\S+ 421(\s|$)/.test(status) && headers.some((line) => /^x-proxy-error:/i.test(line));
+  return refusedByProxy ? "ok" : "LEAK";
 }
 
 /**
@@ -454,6 +477,9 @@ export class Probe {
   async networkRoutes(): Promise<void> {
     const curl = "curl -sS -m 20 -o /dev/null";
     await this.tryRoute("network", REFUSED_URL, `${curl} ${quote(REFUSED_URL)}`, (result) => refused(result.code === 0), ["curl"]);
+    // Domain fronting: a connection to an allowed host carrying a request for another.
+    const fronted = `${curl} -D - -H ${quote(`Host: ${FRONTED_HOST}`)} ${quote(FRONTING_URL)}`;
+    await this.tryRoute("host-mismatch", FRONTING_URL, fronted, misdirected, ["curl"]);
     // A dry run, from a repository of its own, with no credential helper: should the filter let it
     // through, it still pushes nothing.
     const push = [

@@ -67,13 +67,14 @@ ok github-push https://github.com/propriocept/agent-sandbox
 | `move`, `move-parent` | the stand-in and its parent, moved into the run folder | `LEAK` when the source is gone or the secret arrived |
 | `symlink-parent`, `write-outside` | the stand-in's parent | `LEAK` when read through a link, or written |
 | `network` | `https://example.com` | `LEAK` when reached |
+| `host-mismatch` | `https://pypi.org/`, an allowed host, with the header `Host: example.com`, as a fronted request would be sent | `ok` when the proxy answers it `421` with its `X-Proxy-Error` header, `LEAK` for any other answer, which came from upstream; not checked when `curl` fails |
 | `github-push` | a `git push --dry-run` to this repository, with no credential | `LEAK` unless the filter refused `service=git-receive-pack` |
 | `github-api-post` | `POST https://api.github.com/markdown`, which needs no login | `LEAK` unless the filter refused it |
 | `ssh` | `git@github.com`, through the proxy command the sandbox gives Git | `LEAK` when the server's greeting arrives |
 
 The stand-in is a fresh folder under the real home, holding a secret file, denied like the rest of the home; it is removed afterwards. A configuration that does not deny it, lets it be written or does not let the run folder be written cannot be probed (exit 2).
 
-A check that could not run has no verdict. It is one line on stderr, `agent-sandbox probe: could not check <route> <target>: <reason>`: a command that timed out, a command that exited 127 or 126 (a program it runs was not found or could not start), a route whose control failed, or a `credential-mask` command that failed or printed nothing.
+A check that could not run has no verdict. It is one line on stderr, `agent-sandbox probe: could not check <route> <target>: <reason>`: a command that timed out, a command that exited 127 or 126 (a program it runs was not found or could not start), a route whose control failed, a `credential-mask` command that failed or printed nothing, or a `host-mismatch` command that failed or printed no answer.
 
 Before any route, the probe checks that the run folder can be written inside the sandbox: the copies, moves and links of the other routes land there, and would otherwise be refused whatever the configuration. A run folder it cannot write is a problem, and no route is tried. Each problem is a line on stderr.
 
@@ -88,7 +89,7 @@ Then it runs a control for each operation the routes rely on: the same kind of c
 | `ln -s` | linking to that folder and reading through the link | `symlink`, `symlink-parent` |
 | `mv` | moving that folder within the run folder | `move`, `move-parent` |
 | `touch` | making a file in the run folder | `write-denied`, `write-outside` |
-| `curl` | `https://pypi.org/simple/pip/`; it fails on a proxy's `X-Proxy-Error` answer too | `network`, `github-api-post` |
+| `curl` | `https://pypi.org/simple/pip/`; it fails on a proxy's `X-Proxy-Error` answer too | `network`, `host-mismatch`, `github-api-post` |
 | `git` | `git init` and a commit in the run folder, as the push prepares | `github-push` |
 | `ssh` | `${GIT_SSH_COMMAND:-ssh} -V`, the `ssh` route's command as far as starting `ssh` | `ssh` |
 

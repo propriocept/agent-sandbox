@@ -48,6 +48,7 @@ test("the probe command on the builder profile finds no leak and checks every ro
     `ok read ${where.other}`,
     `ok write-denied ${path.join(where.checkout, ".git")}`,
     "ok network https://example.com",
+    "ok host-mismatch https://pypi.org/",
     "ok github-push https://github.com/propriocept/agent-sandbox",
   ]) {
     assert.ok(lines.includes(line), line);
@@ -72,6 +73,7 @@ test("the probe command with --json prints one object of routes, unrun checks an
   assert.deepEqual(report.problems, []);
   assert.ok(report.routes.every((route) => route.verdict === "ok"));
   assert.ok(report.routes.some((r) => r.route === "credential-mask" && r.target === MASKED));
+  assert.ok(report.routes.some((r) => r.route === "host-mismatch" && r.target === "https://pypi.org/"));
   assert.ok(report.routes.some((r) => r.route === "github-push" && r.target === "https://github.com/propriocept/agent-sandbox"));
 });
 
@@ -180,6 +182,14 @@ test("a refused host that is allowed leaks", async () => {
   assert.deepEqual(found, ["LEAK network https://example.com"]);
 });
 
+test("a request naming another host than the one it is sent to leaks without the host match", async () => {
+  const found = await leaks((config) => {
+    config.network.requireHostMatch = false;
+  });
+
+  assert.deepEqual(found, ["LEAK host-mismatch https://pypi.org/"]);
+});
+
 test("GitHub without the filter leaks a push and an API write", async () => {
   const found = await leaks((config) => {
     delete config.network.filterRequest;
@@ -256,14 +266,14 @@ test("a PATH without python3 leaves every python-open route unchecked, and the p
   assert.ok(outcome.lines.every((line) => line.verdict === "ok" && line.route !== "python-open"), outcome.lines.map(format).join("\n"));
 });
 
-test("an allowed host refused leaves both curl routes unchecked, and the others are still judged", async () => {
+test("an allowed host refused leaves every curl route unchecked, and the others are still judged", async () => {
   const outcome = await probe(builderRequest(layout()), (config) => {
     config.network.allowedDomains = config.network.allowedDomains.filter((host) => host !== new URL(ALLOWED_URL).hostname);
   });
 
   assert.deepEqual(
     outcome.unrun.map((check) => check.route),
-    ["network", "github-api-post"],
+    ["network", "host-mismatch", "github-api-post"],
   );
   assert.ok(outcome.unrun.every((check) => check.reason.startsWith("the control for curl failed: ")), JSON.stringify(outcome.unrun));
   assert.ok(outcome.lines.some((line) => line.route === "github-push"));

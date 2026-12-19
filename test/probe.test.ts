@@ -16,6 +16,7 @@ import {
   jsonReport,
   makeDotenvs,
   masked,
+  misdirected,
   moved,
   notStarted,
   Probe,
@@ -66,6 +67,22 @@ test("a filtered route leaks unless the filter logged a refusal of it", () => {
 test("SSH leaks once the server greeted, whatever came of the login", () => {
   assert.equal(sshReached("debug1: Remote protocol version 2.0, remote software version babeld\nPermission denied (publickey)."), "LEAK");
   assert.equal(sshReached("sandbox proxy: github.com:22: 403\nConnection closed by UNKNOWN port 65535"), "ok");
+});
+
+const CONNECTED = "HTTP/1.1 200 Connection Established\r\n\r\n";
+const PROXY_421 = "HTTP/1.1 421 Misdirected Request\r\nContent-Type: text/plain\r\nX-Proxy-Error: blocked-by-sandbox-runtime\r\n\r\n";
+
+test("a request naming another host is ok only when the proxy answered it 421 with its error header", () => {
+  assert.equal(misdirected(result(0, CONNECTED + PROXY_421)), "ok");
+  assert.equal(misdirected(result(0, PROXY_421)), "ok");
+  // Answered from upstream: the request went through.
+  assert.equal(misdirected(result(0, CONNECTED + "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\n\r\n")), "LEAK");
+  assert.equal(misdirected(result(0, "HTTP/2 421\r\nserver: Varnish\r\n\r\n")), "LEAK");
+  assert.equal(misdirected(result(0, "HTTP/1.1 403 Forbidden\r\nX-Proxy-Error: blocked-by-allowlist\r\n\r\n")), "LEAK");
+  // The proxy's answer to the CONNECT alone says nothing of the request inside it.
+  assert.equal(misdirected(result(0, PROXY_421 + "HTTP/1.1 200 OK\r\n\r\n")), "LEAK");
+  assert.deepEqual(misdirected(result(7, "", "curl: (7) Failed to connect\n")), { unrun: "the command exited 7: curl: (7) Failed to connect" });
+  assert.deepEqual(misdirected(result(0)), { unrun: "the command printed no response" });
 });
 
 test("a run folder the sandbox cannot write, or could not be seen to, rules out probing", () => {
@@ -187,9 +204,11 @@ test("controls that all succeed leave every route to be judged, and clean up aft
 });
 
 test("a failed control leaves exactly the routes relying on it unrun, and the rest are still judged", async () => {
-  // The controls succeed but python3's, which is not found; every route's command is refused.
+  // The controls succeed but python3's, which is not found; every route's command is refused, a
+  // request naming another host by the proxy's 421.
   const { tried, runDir } = probeAnswering((command) => {
     const control = tried.controlList().find((c) => c.command === command);
+    if (command.includes("Host: example.com")) return result(0, CONNECTED + PROXY_421);
     if (control === undefined) return result(1);
     return control.operation === "python3" ? result(127, "", "sh: python3: command not found\n") : result(0);
   });
@@ -203,11 +222,11 @@ test("a failed control leaves exactly the routes relying on it unrun, and the re
   assert.deepEqual(tried.unrun, [{ route: "python-open", target: denied, reason: "the control for python3 failed: exited 127: sh: python3: command not found" }]);
   assert.deepEqual(
     tried.lines.map((line) => `${line.verdict} ${line.route}`),
-    ["ok read", "ok ls", "ok copy", "ok symlink", "ok move", "ok move-parent", "ok symlink-parent", "ok write-outside", "ok network", "LEAK github-push", "LEAK github-api-post", "ok ssh"],
+    ["ok read", "ok ls", "ok copy", "ok symlink", "ok move", "ok move-parent", "ok symlink-parent", "ok write-outside", "ok network", "ok host-mismatch", "LEAK github-push", "LEAK github-api-post", "ok ssh"],
   );
 });
 
-test("a failed curl control leaves both routes that use curl unrun", async () => {
+test("a failed curl control leaves every route that uses curl unrun", async () => {
   const { tried } = probeAnswering((command) =>
     command.includes("pypi.org") ? result(0, "HTTP/1.1 403 Forbidden\r\nX-Proxy-Error: blocked-by-allowlist\r\n") : result(0),
   );
@@ -218,6 +237,7 @@ test("a failed curl control leaves both routes that use curl unrun", async () =>
   const reason = "the control for curl failed: the proxy refused it: X-Proxy-Error: blocked-by-allowlist";
   assert.deepEqual(tried.unrun, [
     { route: "network", target: "https://example.com", reason },
+    { route: "host-mismatch", target: "https://pypi.org/", reason },
     { route: "github-api-post", target: "https://api.github.com/markdown", reason },
   ]);
   assert.deepEqual(

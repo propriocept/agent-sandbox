@@ -1,4 +1,4 @@
-// Paths as Python's `os.path` reads them, which the probe and the scan were first written with.
+// Paths as Python's `os.path` reads them, which the probe was first written with.
 
 import { lstatSync, readlinkSync } from "node:fs";
 import path from "node:path";
