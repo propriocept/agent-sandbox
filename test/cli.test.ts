@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, symlinkSyn
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { LAUNCHER_FAILED, LauncherError, main, parseRequest, prepare, UsageError } from "../src/cli.ts";
+import { LAUNCHER_FAILED, LauncherError, main, parseRequest, prepare, takeFlag, UsageError } from "../src/cli.ts";
 import { homeProblem } from "../src/home.ts";
 import { quote, quoteAll, split, SplitError } from "../src/shell.ts";
 
@@ -129,6 +129,15 @@ test("a request with no command is a usage error", () => {
 
 test("a platform other than macOS is the launcher's failure before the request is read", () => {
   assert.throws(() => prepare([], {}, "linux", atElsewhere), (error: unknown) => error instanceof LauncherError && error.message === "agent-sandbox runs on macOS only, not on linux");
+});
+
+test("a flag is taken from the options, never from the command after --", () => {
+  assert.deepEqual(takeFlag(["--json", "--profile", "builder"], "--json"), { present: true, rest: ["--profile", "builder"] });
+  assert.deepEqual(takeFlag(["--profile", "builder"], "--json"), { present: false, rest: ["--profile", "builder"] });
+  assert.deepEqual(takeFlag(["--profile", "builder", "--", "echo", "--json"], "--json"), {
+    present: false,
+    rest: ["--profile", "builder", "--", "echo", "--json"],
+  });
 });
 
 test("a quoted word reads back as itself", () => {

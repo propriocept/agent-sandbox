@@ -16,13 +16,12 @@ import { commandEnv, envProblems, runFolders } from "./env.ts";
 import { homeProblem, userHome } from "./home.ts";
 import { platformProblem } from "./platform.ts";
 import { PROFILES, slotProblems, type Built, type Slots } from "./profiles.ts";
-import { format, probe, summary } from "./probe.ts";
+import { jsonReport, probe, PROBE_CANNOT, probeExit, textReport, type ProbeOutcome } from "./probe.ts";
 import { runInherited, start, stop } from "./sandbox.ts";
 import { quoteAll } from "./shell.ts";
 import { otherWorktrees, WorktreeError } from "./worktrees.ts";
 
 export const LAUNCHER_FAILED = 125;
-export const PROBE_CANNOT = 2;
 
 /** A failure of the launcher itself, before the sandbox starts. */
 export class LauncherError extends Error {}
@@ -104,6 +103,14 @@ export function parseRequest(args: string[], launcher: Readonly<Record<string, s
     throw error;
   }
   return { profile, slots, names, command: positionals, ...(expectProfile === undefined ? {} : { expectProfile }) };
+}
+
+/** `args` without `flag` where it is an option (before any `--`), and whether it was there. */
+export function takeFlag(args: readonly string[], flag: string): { present: boolean; rest: string[] } {
+  const end = args.indexOf("--");
+  const options = end === -1 ? args : args.slice(0, end);
+  const rest = options.filter((arg) => arg !== flag);
+  return { present: rest.length < options.length, rest: end === -1 ? rest : [...rest, ...args.slice(end)] };
 }
 
 /** Make the run folder's home, temp folder and cache, raising a `LauncherError` when one cannot be made. */
@@ -191,34 +198,36 @@ async function stopQuietly(): Promise<void> {
 }
 
 async function probeCommand(args: string[]): Promise<number> {
+  const { present: json, rest } = takeFlag(args, "--json");
   let request: Request;
   try {
-    request = parseRequest(args, process.env);
+    request = parseRequest(rest, process.env);
     if (request.command.length > 0) throw new UsageError("probe takes no command");
   } catch (error) {
     if (!(error instanceof UsageError)) throw error;
     console.error(`agent-sandbox probe: ${error.message}`);
     return PROBE_CANNOT;
   }
-  let outcome;
+  let outcome: ProbeOutcome;
   try {
     outcome = await probe(request);
   } catch (error) {
-    console.error(`agent-sandbox probe: ${error instanceof Error ? error.message : String(error)}`);
-    return PROBE_CANNOT;
+    // A sandbox that does not start, or a check that threw: nothing the probe found can be trusted.
+    outcome = { problems: [error instanceof Error ? error.message : String(error)], lines: [], unrun: [] };
   }
-  if (outcome.problems.length > 0) {
-    console.error(outcome.problems.join("\n"));
-    return PROBE_CANNOT;
+  if (json) {
+    console.log(jsonReport(outcome));
+  } else {
+    const { stdout, stderr } = textReport(outcome);
+    for (const line of stdout) console.log(line);
+    for (const line of stderr) console.error(line);
   }
-  for (const line of outcome.lines) console.log(format(line));
-  console.log(summary(outcome.lines));
-  return outcome.lines.every((line) => line.verdict === "ok") ? 0 : 1;
+  return probeExit(outcome);
 }
 
 const USAGE = [
   "usage: agent-sandbox run --profile <name> --checkout <dir> --run-dir <dir> [options] -- <command...>",
-  "       agent-sandbox probe --profile <name> --checkout <dir> --run-dir <dir> [options]",
+  "       agent-sandbox probe [--json] --profile <name> --checkout <dir> --run-dir <dir> [options]",
 ].join("\n");
 
 /**

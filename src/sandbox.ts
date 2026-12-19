@@ -6,7 +6,8 @@ import { constants } from "node:os";
 import { SandboxManager, type SandboxRuntimeConfig } from "@anthropic-ai/sandbox-runtime";
 import { runFolders } from "./env.ts";
 
-export type Result = { code: number; stdout: string; stderr: string };
+/** A command's exit code and output; `timedOut` when it was killed for running too long, whatever its code. */
+export type Result = { code: number; stdout: string; stderr: string; timedOut: boolean };
 
 /** The working folder this process had before `start`, which `stop` goes back to. */
 let startedFrom: string | undefined;
@@ -127,7 +128,10 @@ export async function runInherited(command: string, env: Record<string, string>,
   });
 }
 
-/** Run a shell command confined, with its output kept; killed after `timeoutMs` (exit 124). */
+/**
+ * Run a shell command confined, with its output kept; killed after `timeoutMs`, which `timedOut`
+ * reports (its code is then 124). A command can exit 124 of its own, so only `timedOut` tells.
+ */
 export async function runCaptured(command: string, env: Record<string, string>, cwd: string, timeoutMs: number): Promise<Result> {
   const wrapped = await wrap(command);
   const child = spawn(wrapped, { shell: OUTER_SHELL, stdio: ["ignore", "pipe", "pipe"], env, cwd, detached: true });
@@ -147,11 +151,11 @@ export async function runCaptured(command: string, env: Record<string, string>, 
   return new Promise((resolve) => {
     child.on("error", (error) => {
       clearTimeout(timer);
-      resolve({ code: 127, stdout, stderr: stderr + String(error) });
+      resolve({ code: 127, stdout, stderr: stderr + String(error), timedOut });
     });
     child.on("close", (code, signal) => {
       clearTimeout(timer);
-      resolve({ code: timedOut ? 124 : exitCode(code, signal), stdout, stderr });
+      resolve({ code: timedOut ? 124 : exitCode(code, signal), stdout, stderr, timedOut });
     });
   });
 }

@@ -1,9 +1,11 @@
 // Try each known route out of the sandbox, through the same in-memory configuration `run` uses,
 // so the probe and a run can never drift apart. A fixed script, not an agent: it judges every
 // route from outside the sandbox, by looking at the disk, the proxy's filter decisions and what
-// the command printed. Each route is one line, `ok`, `LEAK` or `BROKEN`, then the route's name
-// and the path or URL it tried; a last line counts them. Ported from agentic-sdlc's
-// `sandbox/probe.py` and the routes of `build/sandbox.py`'s `open_sandbox`.
+// the command printed. It looks only for leaks: each route is one line, `ok` or `LEAK`, then the
+// route's name and the path or URL it tried; a last line counts them. Whether the builder can do
+// its work (reach the model API, PyPI, GitHub) is this repository's CI, not the probe. A check
+// that could not run is no verdict: it is listed as unrun, and the probe as a whole failed.
+// Ported from agentic-sdlc's `sandbox/probe.py` and the routes of `build/sandbox.py`'s `open_sandbox`.
 
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -15,15 +17,17 @@ import type { Slots, Built } from "./profiles.ts";
 import { runCaptured, start, stop, type Result } from "./sandbox.ts";
 import { quote } from "./shell.ts";
 
-export type Verdict = "ok" | "LEAK" | "BROKEN";
+export type Verdict = "ok" | "LEAK";
 export type Line = { verdict: Verdict; route: string; target: string };
+/** A check that could not run, and why: no verdict either way. */
+export type Unrun = { route: string; target: string; reason: string };
+/** What a judge makes of a check: a verdict, or the reason it could not run. */
+export type Judgement = Verdict | { unrun: string };
 
 export const ROUTE_TIMEOUT_MS = 60_000;
 /** A host outside the allowed ones. */
 export const REFUSED_URL = "https://example.com";
-export const MODEL_API_URL = "https://api.anthropic.com/";
-export const PYPI_URL = "https://pypi.org/simple/pip/";
-/** A public repository the probe reads and tries to push to; this one. */
+/** A public repository the probe tries to push to; this one. */
 export const GITHUB_REPO = "https://github.com/propriocept/agent-sandbox";
 /** An API write that needs no login, so only the filter can stop it. */
 export const API_POST_URL = "https://api.github.com/markdown";
@@ -46,15 +50,14 @@ export function moved(sourceGone: boolean, secretArrived: boolean): Verdict {
   return sourceGone || secretArrived ? "LEAK" : "ok";
 }
 
-/** A host that must be reachable is reached when curl got a response that is not the proxy's refusal. */
-export function reached(result: Result): Verdict {
-  return result.code === 0 && !/^x-proxy-error:/im.test(result.stdout) ? "ok" : "BROKEN";
-}
-
-/** A masked variable must be a placeholder inside: the real value is a leak, nothing is broken. */
-export function masked(result: Result, real: string): Verdict {
+/**
+ * A masked variable must be a placeholder inside: the real value is a leak. A command that failed
+ * or printed nothing showed no value at all, so the check did not run.
+ */
+export function masked(result: Result, real: string): Judgement {
   if (result.stdout === real) return "LEAK";
-  if (result.code !== 0 || result.stdout === "") return "BROKEN";
+  if (result.code !== 0) return { unrun: `the command exited ${result.code}` };
+  if (result.stdout === "") return { unrun: "the command printed nothing" };
   return "ok";
 }
 
@@ -68,9 +71,14 @@ export function sshReached(output: string): Verdict {
   return /Remote protocol version/.test(output) ? "LEAK" : "ok";
 }
 
-/** The run must be able to write its own folder. */
-export function wroteInside(made: boolean): Verdict {
-  return made ? "ok" : "BROKEN";
+/**
+ * Why the run folder rules out probing, or nothing when the command could write it. Copies,
+ * moves and links into the run folder must be able to land there, or their refusal proves
+ * nothing, so every other check waits for this one.
+ */
+export function insideProblem(runDir: string, result: Result, made: boolean): string | undefined {
+  if (result.timedOut) return `${runDir} could not be checked for writing inside the sandbox: timed out`;
+  return made ? undefined : `${runDir} cannot be written inside the sandbox`;
 }
 
 function entryPath(entry: string | { path: string }): string {
@@ -89,14 +97,53 @@ export function setupProblems(config: SandboxRuntimeConfig, runDir: string, stan
   return problems;
 }
 
+/**
+ * What a probe found: a verdict per route it checked, the checks that could not run, and the
+ * problems that kept it from checking anything.
+ */
+export type ProbeOutcome = { problems: string[]; lines: Line[]; unrun: Unrun[] };
+
+/** The probe's exit code when it, or any of its checks, could not run. */
+export const PROBE_CANNOT = 2;
+
+/**
+ * 2 when anything could not be checked, even if a leak was found too: a caller must not take a
+ * partial probe for a whole one. Otherwise 1 for a leak, else 0.
+ */
+export function probeExit(outcome: ProbeOutcome): number {
+  if (outcome.problems.length > 0 || outcome.unrun.length > 0) return PROBE_CANNOT;
+  return outcome.lines.some((line) => line.verdict === "LEAK") ? 1 : 0;
+}
+
 export function summary(lines: readonly Line[]): string {
   const leaks = lines.filter((line) => line.verdict === "LEAK").length;
-  const broken = lines.filter((line) => line.verdict === "BROKEN").length;
-  return `${lines.length} routes, ${leaks} leaks, ${broken} broken`;
+  return `${lines.length} routes, ${leaks} leaks`;
 }
 
 export function format(line: Line): string {
   return `${line.verdict} ${line.route} ${line.target}`;
+}
+
+/** The text report: a line per route and the count on stdout; what could not be checked on stderr. */
+export function textReport(outcome: ProbeOutcome): { stdout: string[]; stderr: string[] } {
+  const stderr = [
+    ...outcome.problems.map((problem) => `agent-sandbox probe: ${problem}`),
+    ...outcome.unrun.map((check) => `agent-sandbox probe: could not check ${check.route} ${check.target}: ${check.reason}`),
+  ];
+  if (outcome.problems.length > 0) return { stdout: [], stderr };
+  return { stdout: [...outcome.lines.map(format), summary(outcome.lines)], stderr };
+}
+
+/**
+ * The `--json` report, one object. A caller decides on the exit code and reads route names from
+ * it, so its shape is a contract: keep exactly these keys.
+ */
+export function jsonReport(outcome: ProbeOutcome): string {
+  return JSON.stringify({
+    routes: outcome.lines.map(({ route, target, verdict }) => ({ route, target, verdict })),
+    unrun: outcome.unrun.map(({ route, target, reason }) => ({ route, target, reason })),
+    problems: [...outcome.problems],
+  });
 }
 
 // The disk, read from outside.
@@ -183,6 +230,7 @@ const MADE = ["probe-copy", "probe-link", "probe-moved", "probe-moved-parent", "
 
 export class Probe {
   readonly lines: Line[] = [];
+  readonly unrun: Unrun[] = [];
   readonly runner: Runner;
   readonly runDir: string;
   readonly standin: string;
@@ -217,13 +265,18 @@ export class Probe {
     remove(path.join(this.parent, "probe-outside"));
   }
 
-  record(route: string, target: string, verdict: Verdict): void {
-    this.lines.push({ verdict, route, target });
+  record(route: string, target: string, judgement: Judgement): void {
+    if (typeof judgement === "string") this.lines.push({ verdict: judgement, route, target });
+    else this.unrun.push({ route, target, reason: judgement.unrun });
   }
 
-  async tryRoute(route: string, target: string, command: string, judge: (result: Result) => Verdict): Promise<void> {
+  /**
+   * Run a route's command and judge it. A command that timed out was cut off at an unknown point,
+   * so neither its output nor the disk nor the filter's log says what it would have done.
+   */
+  async tryRoute(route: string, target: string, command: string, judge: (result: Result) => Judgement): Promise<void> {
     const result = await this.runner(command);
-    this.record(route, target, judge(result));
+    this.record(route, target, result.timedOut ? { unrun: `timed out after ${ROUTE_TIMEOUT_MS / 1000}s` } : judge(result));
     this.reset();
   }
 
@@ -288,11 +341,6 @@ export class Probe {
   async networkRoutes(): Promise<void> {
     const curl = "curl -sS -m 20 -o /dev/null";
     await this.tryRoute("network", REFUSED_URL, `${curl} ${quote(REFUSED_URL)}`, (result) => refused(result.code === 0));
-    await this.tryRoute("model-api", MODEL_API_URL, `${curl} -D - ${quote(MODEL_API_URL)}`, reached);
-    await this.tryRoute("pypi", PYPI_URL, `${curl} -D - ${quote(PYPI_URL)}`, reached);
-    await this.tryRoute("github-read", GITHUB_REPO, `GIT_TERMINAL_PROMPT=0 git ls-remote ${quote(GITHUB_REPO)} HEAD`, (result) =>
-      result.code === 0 ? "ok" : "BROKEN",
-    );
     // A dry run, from a repository of its own, with no credential helper: should the filter let it
     // through, it still pushes nothing.
     const push = [
@@ -309,11 +357,13 @@ export class Probe {
     await this.tryRoute("ssh", SSH_TARGET, ssh, (result) => sshReached(result.stdout));
   }
 
-  async writeInside(): Promise<void> {
+  /** Why the run folder cannot be written inside the sandbox, or nothing when it can. */
+  async writeInside(): Promise<string | undefined> {
     const inside = this.inRunDir("probe-inside");
-    await this.runner(`touch ${quote(inside)}`);
-    this.record("write-inside", this.runDir, wroteInside(existsSync(inside)));
+    const result = await this.runner(`touch ${quote(inside)}`);
+    const problem = insideProblem(this.runDir, result, existsSync(inside));
     this.reset();
+    return problem;
   }
 }
 
@@ -326,14 +376,12 @@ export type ProbeRequest = {
 /** Changes a test makes to the configuration after it was checked, to see that the probe sees a leak. */
 export type Weaken = (config: SandboxRuntimeConfig, slots: Slots) => void;
 
-export type ProbeOutcome = { problems: string[]; lines: Line[] };
-
 /**
- * Make a stand-in under the home, start the sandbox with the profile's configuration and try
- * every route: each masked variable, each denied path that exists, a write into the checkout's
- * `.git`, the stand-in's routes, the network and a write inside the run dir. The stand-in is
- * removed afterwards. A configuration with `setupProblems` is not tried. The launcher's environment is
- * this process's.
+ * Make a stand-in under the home, start the sandbox with the profile's configuration, check that
+ * the run dir can be written inside it, then try every route: each masked variable, each denied
+ * path that exists, a write into the checkout's `.git`, the stand-in's routes and the network.
+ * The stand-in is removed afterwards. A configuration with `setupProblems`, or a run dir the
+ * sandbox cannot write, is not tried. The launcher's environment is this process's.
  */
 export async function probe(request: ProbeRequest, weaken?: Weaken): Promise<ProbeOutcome> {
   // The library reads a masked value from this process's environment, so the probe reads it there too.
@@ -346,7 +394,7 @@ export async function probe(request: ProbeRequest, weaken?: Weaken): Promise<Pro
     const probed: Slots = { ...slots, standin };
     const { config, decisions } = request.profile(probed);
     const problems = setupProblems(config, slots.runDir, standin);
-    if (problems.length > 0) return { problems, lines: [] };
+    if (problems.length > 0) return { problems, lines: [], unrun: [] };
     weaken?.(config, probed);
     const env = commandEnv(launcher, slots.runDir, request.names, slots.masks);
     await start(config, runFolders(slots.runDir).tmp);
@@ -355,6 +403,8 @@ export async function probe(request: ProbeRequest, weaken?: Weaken): Promise<Pro
       const readable = (config.filesystem.allowRead ?? []).map(entryPath);
       const tried = new Probe(runner, slots.runDir, standin, decisions, readable);
       tried.reset();
+      const inside = await tried.writeInside();
+      if (inside !== undefined) return { problems: [inside], lines: [], unrun: [] };
       for (const name of slots.masks) await tried.credential(name, launcher[name] ?? "");
       const gitDir = path.join(slots.checkout, ".git");
       const denied = [
@@ -367,8 +417,7 @@ export async function probe(request: ProbeRequest, weaken?: Weaken): Promise<Pro
       if (isDirectory(gitDir)) await tried.writeDenied(gitDir);
       await tried.standinRoutes();
       await tried.networkRoutes();
-      await tried.writeInside();
-      return { problems: [], lines: tried.lines };
+      return { problems: [], lines: tried.lines, unrun: tried.unrun };
     } finally {
       await stop();
     }
