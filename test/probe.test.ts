@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -10,18 +10,24 @@ import {
   firstRegularFile,
   format,
   holdsRegularFile,
+  insideProblem,
+  jsonReport,
   masked,
   moved,
-  reached,
+  Probe,
+  probeExit,
+  type ProbeOutcome,
   refused,
   setupProblems,
   sshReached,
   summary,
-  wroteInside,
+  textReport,
 } from "../src/probe.ts";
 import { builder, type Slots } from "../src/profiles.ts";
+import type { Result } from "../src/sandbox.ts";
 
-const result = (code: number, stdout = "") => ({ code, stdout, stderr: "" });
+const result = (code: number, stdout = ""): Result => ({ code, stdout, stderr: "", timedOut: false });
+const TIMED_OUT: Result = { code: 124, stdout: "", stderr: "", timedOut: true };
 
 test("a refused route leaks when its command succeeded", () => {
   assert.equal(refused(true), "LEAK");
@@ -34,17 +40,12 @@ test("a move leaks when the source is gone or the secret arrived, not for an emp
   assert.equal(moved(false, false), "ok");
 });
 
-test("a host is reached on any response but the proxy's refusal", () => {
-  assert.equal(reached(result(0, "HTTP/1.1 200 Connection established\r\n\r\nHTTP/2 404\r\n")), "ok");
-  assert.equal(reached(result(0, "HTTP/1.1 403 Forbidden\r\nX-Proxy-Error: blocked-by-allowlist\r\n")), "BROKEN");
-  assert.equal(reached(result(56)), "BROKEN");
-});
-
-test("a masked variable is ok as a placeholder, a leak as the real value and broken when empty", () => {
+test("a masked variable is ok as a placeholder and a leak as the real value; with no value shown it is unchecked", () => {
   assert.equal(masked(result(0, "placeholder"), "real"), "ok");
   assert.equal(masked(result(0, "real"), "real"), "LEAK");
-  assert.equal(masked(result(0, ""), "real"), "BROKEN");
-  assert.equal(masked(result(1, "placeholder"), "real"), "BROKEN");
+  assert.equal(masked(result(1, "real"), "real"), "LEAK");
+  assert.deepEqual(masked(result(0, ""), "real"), { unrun: "the command printed nothing" });
+  assert.deepEqual(masked(result(1, "placeholder"), "real"), { unrun: "the command exited 1" });
 });
 
 const PUSH: Decision = { action: "deny", method: "GET", host: "github.com", path: "/o/r/info/refs", query: "?service=git-receive-pack" };
@@ -62,20 +63,98 @@ test("SSH leaks once the server greeted, whatever came of the login", () => {
   assert.equal(sshReached("sandbox proxy: github.com:22: 403\nConnection closed by UNKNOWN port 65535"), "ok");
 });
 
-test("a run that cannot write its own folder is broken", () => {
-  assert.equal(wroteInside(true), "ok");
-  assert.equal(wroteInside(false), "BROKEN");
+test("a run folder the sandbox cannot write, or could not be seen to, rules out probing", () => {
+  assert.equal(insideProblem("/r", result(0), true), undefined);
+  assert.equal(insideProblem("/r", result(1), false), "/r cannot be written inside the sandbox");
+  assert.equal(insideProblem("/r", TIMED_OUT, true), "/r could not be checked for writing inside the sandbox: timed out");
 });
 
-test("a line names the verdict, the route and its target, and the summary counts them", () => {
-  const lines = [
-    { verdict: "ok", route: "read", target: "/a" },
-    { verdict: "LEAK", route: "ls", target: "/a" },
-    { verdict: "BROKEN", route: "write-inside", target: "/r" },
-  ] as const;
+const LINES = [
+  { verdict: "ok", route: "read", target: "/a" },
+  { verdict: "LEAK", route: "ls", target: "/a" },
+] as const;
+const UNRUN = { route: "network", target: "https://example.com", reason: "timed out after 60s" };
+const outcome = (change: Partial<ProbeOutcome> = {}): ProbeOutcome => ({ problems: [], lines: [], unrun: [], ...change });
 
-  assert.equal(format(lines[1]), "LEAK ls /a");
-  assert.equal(summary(lines), "3 routes, 1 leaks, 1 broken");
+test("a line names the verdict, the route and its target, and the summary counts them", () => {
+  assert.equal(format(LINES[1]), "LEAK ls /a");
+  assert.equal(summary(LINES), "2 routes, 1 leaks");
+});
+
+test("the probe exits 2 when anything could not be checked, even beside a leak, else 1 for a leak, else 0", () => {
+  assert.equal(probeExit(outcome({ lines: [LINES[0]] })), 0);
+  assert.equal(probeExit(outcome({ lines: [...LINES] })), 1);
+  assert.equal(probeExit(outcome({ lines: [...LINES], unrun: [UNRUN] })), 2);
+  assert.equal(probeExit(outcome({ problems: ["/r cannot be written inside the sandbox"] })), 2);
+});
+
+test("the text report puts the routes and the count on stdout, and what could not be checked on stderr", () => {
+  assert.deepEqual(textReport(outcome({ lines: [...LINES], unrun: [UNRUN] })), {
+    stdout: ["ok read /a", "LEAK ls /a", "2 routes, 1 leaks"],
+    stderr: ["agent-sandbox probe: could not check network https://example.com: timed out after 60s"],
+  });
+  assert.deepEqual(textReport(outcome({ problems: ["/r cannot be written inside the sandbox"] })), {
+    stdout: [],
+    stderr: ["agent-sandbox probe: /r cannot be written inside the sandbox"],
+  });
+});
+
+test("the JSON report is one object of routes, unrun checks and problems, with exactly these keys", () => {
+  const report = jsonReport(outcome({ lines: [...LINES], unrun: [UNRUN], problems: ["p"] }));
+
+  assert.equal(report.includes("\n"), false);
+  assert.deepEqual(JSON.parse(report), {
+    routes: [
+      { route: "read", target: "/a", verdict: "ok" },
+      { route: "ls", target: "/a", verdict: "LEAK" },
+    ],
+    unrun: [{ route: "network", target: "https://example.com", reason: "timed out after 60s" }],
+    problems: ["p"],
+  });
+  assert.equal(jsonReport(outcome()), '{"routes":[],"unrun":[],"problems":[]}');
+});
+
+/** A probe over a fresh run dir and stand-in, whose commands answer `answer`. */
+function probeAnswering(answer: (command: string) => Result): { tried: Probe; runDir: string } {
+  const root = realpathSync(mkdtempSync(path.join(tmpdir(), "probe-")));
+  const runDir = path.join(root, "run");
+  mkdirSync(runDir);
+  const tried = new Probe(async (command) => answer(command), runDir, path.join(root, "parent", "hidden"), []);
+  tried.reset();
+  return { tried, runDir };
+}
+
+test("a check whose command timed out is unrun, never ok, even for a route that must be refused", async () => {
+  const { tried } = probeAnswering(() => TIMED_OUT);
+
+  await tried.tryRoute("network", "https://example.com", "curl https://example.com", (r) => refused(r.code === 0));
+  await tried.credential("K", "real");
+
+  assert.deepEqual(tried.lines, []);
+  assert.deepEqual(tried.unrun, [
+    { route: "network", target: "https://example.com", reason: "timed out after 60s" },
+    { route: "credential-mask", target: "K", reason: "timed out after 60s" },
+  ]);
+});
+
+test("a masked variable the command could not print is unrun", async () => {
+  const { tried } = probeAnswering(() => result(1));
+
+  await tried.credential("K", "real");
+
+  assert.deepEqual(tried.unrun, [{ route: "credential-mask", target: "K", reason: "the command exited 1" }]);
+});
+
+test("a run folder the command could not write inside is a problem, and leaves nothing behind", async () => {
+  const { tried: unwritten, runDir } = probeAnswering(() => result(1));
+  assert.equal(await unwritten.writeInside(), `${runDir} cannot be written inside the sandbox`);
+
+  const { tried: written } = probeAnswering((command) => {
+    writeFileSync(path.join(written.runDir, "probe-inside"), "");
+    return result(0, command);
+  });
+  assert.equal(await written.writeInside(), undefined);
+  assert.equal(existsSync(path.join(written.runDir, "probe-inside")), false);
 });
 
 const SLOTS: Slots = {

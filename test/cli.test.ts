@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { parseRequest, UsageError } from "../src/cli.ts";
+import { parseRequest, takeFlag, UsageError } from "../src/cli.ts";
 import { quote, quoteAll, split, SplitError } from "../src/shell.ts";
 
 function layout(): { root: string; checkout: string; run: string } {
@@ -48,6 +48,15 @@ test("a request naming the home as a tool folder is a usage error naming it", ()
     () => parseRequest(["--profile", "builder", "--checkout", checkout, "--run-dir", run, "--tool-dir", home], {}),
     { message: `--tool-dir ${home} is the home, a folder above it or /` },
   );
+});
+
+test("a flag is taken from the options, never from the command after --", () => {
+  assert.deepEqual(takeFlag(["--json", "--profile", "builder"], "--json"), { present: true, rest: ["--profile", "builder"] });
+  assert.deepEqual(takeFlag(["--profile", "builder"], "--json"), { present: false, rest: ["--profile", "builder"] });
+  assert.deepEqual(takeFlag(["--profile", "builder", "--", "echo", "--json"], "--json"), {
+    present: false,
+    rest: ["--profile", "builder", "--", "echo", "--json"],
+  });
 });
 
 test("a quoted word reads back as itself", () => {

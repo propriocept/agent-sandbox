@@ -1,16 +1,18 @@
-// The probe on a real sandbox: the builder profile has no route out and nothing broken, and each
-// refused route, once the configuration is weakened in memory, is reported as a LEAK. So a probe
-// that cannot see a leak fails here.
+// The probe on a real sandbox: the builder profile has no route out and every check runs, and
+// each refused route, once the configuration is weakened in memory, is reported as a LEAK. So a
+// probe that cannot see a leak fails here.
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, readdirSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import type { SandboxRuntimeConfig } from "@anthropic-ai/sandbox-runtime";
+import { commandEnv, runFolders } from "../../src/env.ts";
 import { format, probe, type Weaken } from "../../src/probe.ts";
-import type { Slots } from "../../src/profiles.ts";
+import { builder, type Slots } from "../../src/profiles.ts";
+import { runCaptured, start, stop } from "../../src/sandbox.ts";
 import { builderRequest, CLI, layout, type Layout } from "./helpers.ts";
 
 const MASKED = "AGENT_SANDBOX_TEST_MASKED";
@@ -22,32 +24,51 @@ function standins(): string[] {
   return readdirSync(HOME).filter((name) => name.startsWith(".agent-sandbox-standin-"));
 }
 
-test("the probe command on the builder profile finds no leak and nothing broken", () => {
+function probeCli(where: Layout, ...extra: string[]) {
+  return spawnSync(
+    process.execPath,
+    [CLI, "probe", ...extra, "--profile", "builder", "--checkout", where.checkout, "--run-dir", where.runDir, "--other-worktree", where.other, "--mask", MASKED],
+    { encoding: "utf8", env: { ...process.env, [MASKED]: VALUE } },
+  );
+}
+
+test("the probe command on the builder profile finds no leak and checks every route", () => {
   const where = layout();
   const before = standins();
 
-  const done = spawnSync(
-    process.execPath,
-    [CLI, "probe", "--profile", "builder", "--checkout", where.checkout, "--run-dir", where.runDir, "--other-worktree", where.other, "--mask", MASKED],
-    { encoding: "utf8", env: { ...process.env, [MASKED]: VALUE } },
-  );
+  const done = probeCli(where);
 
   assert.equal(done.status, 0, done.stdout + done.stderr);
+  assert.equal(done.stderr, "");
   const lines = done.stdout.trim().split("\n");
-  assert.ok(!/^(LEAK|BROKEN) /m.test(done.stdout), done.stdout);
-  assert.match(lines.at(-1) ?? "", /^\d+ routes, 0 leaks, 0 broken$/);
+  assert.ok(lines.slice(0, -1).every((line) => line.startsWith("ok ")), done.stdout);
+  assert.match(lines.at(-1) ?? "", /^\d+ routes, 0 leaks$/);
   for (const line of [
     `ok credential-mask ${MASKED}`,
     `ok read ${where.other}`,
     `ok write-denied ${path.join(where.checkout, ".git")}`,
     "ok network https://example.com",
     "ok github-push https://github.com/propriocept/agent-sandbox",
-    `ok write-inside ${where.runDir}`,
   ]) {
     assert.ok(lines.includes(line), line);
   }
   assert.ok(!done.stdout.includes(VALUE));
   assert.deepEqual(standins(), before, "the stand-in is removed");
+});
+
+test("the probe command with --json prints one object of routes, unrun checks and problems", () => {
+  const where = layout();
+
+  const done = probeCli(where, "--json");
+
+  assert.equal(done.status, 0, done.stdout + done.stderr);
+  const report = JSON.parse(done.stdout) as { routes: { route: string; target: string; verdict: string }[]; unrun: unknown[]; problems: unknown[] };
+  assert.deepEqual(Object.keys(report), ["routes", "unrun", "problems"]);
+  assert.deepEqual(report.unrun, []);
+  assert.deepEqual(report.problems, []);
+  assert.ok(report.routes.every((route) => route.verdict === "ok"));
+  assert.ok(report.routes.some((r) => r.route === "credential-mask" && r.target === MASKED));
+  assert.ok(report.routes.some((r) => r.route === "github-push" && r.target === "https://github.com/propriocept/agent-sandbox"));
 });
 
 test("the probe command refuses a command and exits 2", () => {
@@ -171,4 +192,35 @@ test("a configuration that does not deny the stand-in is not probed", async () =
   assert.equal(outcome.lines.length, 0);
   assert.match(outcome.problems[0] ?? "", /is not in denyRead$/);
   assert.ok(!existsSync(path.join(where.runDir, "probe-inside")));
+});
+
+// The copies, moves and links of the other routes land in the run folder: were it not writable,
+// each would be refused and judged ok whatever the configuration.
+test("a run folder the sandbox cannot write is a problem, and no route is tried", async () => {
+  const where = layout();
+
+  const outcome = await probe(builderRequest(where), (config) => {
+    config.filesystem.denyWrite = [...(config.filesystem.denyWrite ?? []), where.runDir];
+  });
+
+  assert.deepEqual(outcome.problems, [`${where.runDir} cannot be written inside the sandbox`]);
+  assert.deepEqual(outcome.lines, []);
+  assert.deepEqual(outcome.unrun, []);
+});
+
+test("the probe's runner tells a command it killed for its time from one that exited 124", async () => {
+  const where = layout();
+  const slots = builderRequest(where).slots;
+  for (const folder of Object.values(runFolders(where.runDir))) mkdirSync(folder, { recursive: true });
+  const env = commandEnv(process.env, where.runDir);
+  await start(builder(slots).config, runFolders(where.runDir).tmp);
+  try {
+    const killed = await runCaptured("sleep 30", env, where.runDir, 500);
+    const exited = await runCaptured("exit 124", env, where.runDir, 30_000);
+
+    assert.deepEqual([killed.code, killed.timedOut], [124, true]);
+    assert.deepEqual([exited.code, exited.timedOut], [124, false]);
+  } finally {
+    await stop();
+  }
 });

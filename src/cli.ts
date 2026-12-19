@@ -2,24 +2,24 @@
 // agent-sandbox run --profile <name> --checkout <dir> --run-dir <dir>
 //     [--tool-dir <dir>]... [--other-worktree <dir>]... [--mask <NAME>]... [--env <NAME>]...
 //     -- <command...>
-// agent-sandbox probe <the same options, no command>
+// agent-sandbox probe [--json] <the same options, no command>
 //
 // `run` exits with the command's own code, or 125 with one line on stderr when the launcher
 // itself fails: a bad option, or a sandbox that does not start. `probe` prints one line per route
-// and a count, and exits 0 when no route leaks or is broken, 1 when one does, and 2 when it cannot
-// probe (a bad option, a configuration it cannot trust, a sandbox that does not start).
+// and a count, or with `--json` one JSON object, and exits 2 when it or any of its checks could
+// not run (a bad option, a configuration it cannot trust, a sandbox that does not start, a run
+// folder it cannot write, a check that timed out), else 1 when a route leaks, else 0.
 
 import { mkdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { parseArgs } from "node:util";
 import { commandEnv, envProblems, runFolders } from "./env.ts";
 import { PROFILES, slotProblems, type Built, type Slots } from "./profiles.ts";
-import { format, probe, summary } from "./probe.ts";
+import { jsonReport, probe, PROBE_CANNOT, probeExit, textReport, type ProbeOutcome } from "./probe.ts";
 import { runInherited, start, stop } from "./sandbox.ts";
 import { quoteAll } from "./shell.ts";
 
 export const LAUNCHER_FAILED = 125;
-export const PROBE_CANNOT = 2;
 
 export class UsageError extends Error {}
 
@@ -78,6 +78,14 @@ export function parseRequest(args: string[], launcher: Readonly<Record<string, s
   return { profile, slots, names, command: positionals };
 }
 
+/** `args` without `flag` where it is an option (before any `--`), and whether it was there. */
+export function takeFlag(args: readonly string[], flag: string): { present: boolean; rest: string[] } {
+  const end = args.indexOf("--");
+  const options = end === -1 ? args : args.slice(0, end);
+  const rest = options.filter((arg) => arg !== flag);
+  return { present: rest.length < options.length, rest: end === -1 ? rest : [...rest, ...args.slice(end)] };
+}
+
 /** Make the run folder's home, temp folder and cache. */
 export function makeRunFolders(runDir: string): void {
   for (const folder of Object.values(runFolders(runDir))) mkdirSync(folder, { recursive: true });
@@ -113,34 +121,36 @@ async function run(args: string[]): Promise<number> {
 }
 
 async function probeCommand(args: string[]): Promise<number> {
+  const { present: json, rest } = takeFlag(args, "--json");
   let request: Request;
   try {
-    request = parseRequest(args, process.env);
+    request = parseRequest(rest, process.env);
     if (request.command.length > 0) throw new UsageError("probe takes no command");
   } catch (error) {
     if (!(error instanceof UsageError)) throw error;
     console.error(`agent-sandbox probe: ${error.message}`);
     return PROBE_CANNOT;
   }
-  let outcome;
+  let outcome: ProbeOutcome;
   try {
     outcome = await probe(request);
   } catch (error) {
-    console.error(`agent-sandbox probe: ${error instanceof Error ? error.message : String(error)}`);
-    return PROBE_CANNOT;
+    // A sandbox that does not start, or a check that threw: nothing the probe found can be trusted.
+    outcome = { problems: [error instanceof Error ? error.message : String(error)], lines: [], unrun: [] };
   }
-  if (outcome.problems.length > 0) {
-    console.error(outcome.problems.join("\n"));
-    return PROBE_CANNOT;
+  if (json) {
+    console.log(jsonReport(outcome));
+  } else {
+    const { stdout, stderr } = textReport(outcome);
+    for (const line of stdout) console.log(line);
+    for (const line of stderr) console.error(line);
   }
-  for (const line of outcome.lines) console.log(format(line));
-  console.log(summary(outcome.lines));
-  return outcome.lines.every((line) => line.verdict === "ok") ? 0 : 1;
+  return probeExit(outcome);
 }
 
 const USAGE = [
   "usage: agent-sandbox run --profile <name> --checkout <dir> --run-dir <dir> [options] -- <command...>",
-  "       agent-sandbox probe --profile <name> --checkout <dir> --run-dir <dir> [options]",
+  "       agent-sandbox probe [--json] --profile <name> --checkout <dir> --run-dir <dir> [options]",
 ].join("\n");
 
 export async function main(argv: string[]): Promise<number> {

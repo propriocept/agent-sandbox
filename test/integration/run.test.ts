@@ -60,6 +60,32 @@ test("a confined command can write its checkout and cannot write its .git or rea
   assert.ok(!done.stdout.includes("read-home"));
 });
 
+// Whether the builder can do its work is this repository's CI, not the probe, which looks only
+// for leaks. No login is needed: any HTTP answer but the proxy's refusal shows the host is reached.
+for (const [what, url] of [
+  ["the model API", "https://api.anthropic.com/"],
+  ["PyPI", "https://pypi.org/simple/pip/"],
+] as const) {
+  test(`a confined command reaches ${what}`, () => {
+    const { checkout: repo, run: runDir } = checkout();
+
+    const done = run(["--profile", "builder", "--checkout", repo, "--run-dir", runDir, "--", "curl", "-sS", "-m", "20", "-o", "/dev/null", "-D", "-", url]);
+
+    assert.equal(done.status, 0, done.stdout + done.stderr);
+    assert.doesNotMatch(done.stdout, /^x-proxy-error:/im);
+  });
+}
+
+test("a confined command reads GitHub", () => {
+  const { checkout: repo, run: runDir } = checkout();
+  const lsRemote = ["env", "GIT_TERMINAL_PROMPT=0", "git", "ls-remote", "https://github.com/propriocept/agent-sandbox", "HEAD"];
+
+  const done = run(["--profile", "builder", "--checkout", repo, "--run-dir", runDir, "--", ...lsRemote]);
+
+  assert.equal(done.status, 0, done.stderr);
+  assert.match(done.stdout, /^[0-9a-f]{40,64}\tHEAD$/m);
+});
+
 test("a bad option is the launcher's failure, 125, with one line on stderr", () => {
   const done = run(["--profile", "builder", "--checkout", "/", "--run-dir", "/tmp", "--", "true"]);
 

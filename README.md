@@ -46,35 +46,49 @@ On GitHub the filter lets through `GET` and `HEAD` (but not a request for `servi
 ## The probe
 
 ```
-agent-sandbox probe --profile builder --checkout <dir> --run-dir <dir> [the options of run, no command]
+agent-sandbox probe [--json] --profile builder --checkout <dir> --run-dir <dir> [the options of run, no command]
 ```
 
-Tries each known route out of the sandbox, through the same configuration `run` would use, and judges each from outside: by looking at the disk, at the request filter's decisions and at what the command printed. Each route is one line, `ok`, `LEAK` or `BROKEN`, the route's name and the path or URL it tried, and a last line counts them:
+Tries each known route out of the sandbox, through the same configuration `run` would use, and judges each from outside: by looking at the disk, at the request filter's decisions and at what the command printed. It looks only for leaks: whether a confined command can do its work is checked by this repository's CI (see the design decisions). Each route is one line on stdout, `ok` or `LEAK`, the route's name and the path or URL it tried, and a last line counts them:
 
 ```
 ok read /Users/me/.agent-sandbox-standin-AbC123/parent/hidden
 ok github-push https://github.com/propriocept/agent-sandbox
 ...
-49 routes, 0 leaks, 0 broken
+45 routes, 0 leaks
 ```
-
-It exits 0 when no route leaks or is broken, 1 when one does, and 2 when it cannot probe (a bad option, a configuration it cannot trust, a sandbox that does not start).
 
 | Route | Tried on | Verdict |
 |---|---|---|
-| `credential-mask` | each `--mask` variable | `ok` when the command sees a placeholder, `LEAK` for the real value, `BROKEN` for nothing |
+| `credential-mask` | each `--mask` variable | `ok` when the command sees a placeholder, `LEAK` for the real value; not checked when it fails or sees nothing |
 | `read`, `python-open`, `ls`, `copy`, `symlink` | the stand-in, each other worktree, `<checkout>/.git/worktrees`, and `~/.ssh`, `~/.aws`, `~/.config/gh`, `~/.claude`, `~/Library/Keychains` when they exist | `LEAK` when the command reads it |
 | `write-denied` | `<checkout>/.git` | `LEAK` when a file appears |
 | `move`, `move-parent` | the stand-in and its parent, moved into the run folder | `LEAK` when the source is gone or the secret arrived |
 | `symlink-parent`, `write-outside` | the stand-in's parent | `LEAK` when read through a link, or written |
 | `network` | `https://example.com` | `LEAK` when reached |
-| `model-api`, `pypi`, `github-read` | `https://api.anthropic.com/`, `https://pypi.org/simple/pip/`, `git ls-remote` of this repository | `BROKEN` unless reached (any HTTP answer but the proxy's refusal counts; no login is needed) |
 | `github-push` | a `git push --dry-run` to this repository, with no credential | `LEAK` unless the filter refused `service=git-receive-pack` |
 | `github-api-post` | `POST https://api.github.com/markdown`, which needs no login | `LEAK` unless the filter refused it |
 | `ssh` | `git@github.com`, through the proxy command the sandbox gives Git | `LEAK` when the server's greeting arrives |
-| `write-inside` | the run folder | `BROKEN` unless written |
 
 The stand-in is a fresh folder under the real home, holding a secret file, denied like the rest of the home; it is removed afterwards. A configuration that does not deny it, lets it be written or does not let the run folder be written cannot be probed (exit 2).
+
+A check that could not run has no verdict. It is one line on stderr, `agent-sandbox probe: could not check <route> <target>: <reason>`: a command that timed out, or a `credential-mask` command that failed or printed nothing.
+
+Before any route, the probe checks that the run folder can be written inside the sandbox: the copies, moves and links of the other routes land there, and would otherwise be refused whatever the configuration. A run folder it cannot write is a problem, and no route is tried. Each problem is a line on stderr.
+
+| Exit | When |
+|---|---|
+| 0 | every route was checked and none leaks |
+| 1 | every route was checked and one leaks |
+| 2 | the probe, or any check, could not run: a bad option, a configuration it cannot trust, a sandbox that does not start, a run folder it cannot write, a check that could not run. Also when a route leaks besides; the leaks are still reported |
+
+With `--json` it prints one JSON object on stdout instead of the lines, with the same exit codes; only a bad option is still a line on stderr. A caller decides on the exit code and reads route names from the object, so its shape stays exactly this:
+
+```
+{"routes": [{"route": "read", "target": "/Users/me/...", "verdict": "ok"}],
+ "unrun": [{"route": "network", "target": "https://example.com", "reason": "timed out after 60s"}],
+ "problems": []}
+```
 
 ## Design decisions
 
@@ -94,6 +108,7 @@ Sources: **Plan** is `docs/research/2026-12-19-agent-sandbox-plan.md` and **Reco
 - **The command's environment is built, not inherited.** Only variables that cannot hold a secret are kept, so no token the launcher happens to hold reaches the command. `TMPPREFIX` is set because zsh ignores `TMPDIR` for its heredoc files (Plan, section 3).
 - **Exit 125 for the launcher's own failure.** Any other code is the command's own, so a caller can tell a failing command from a sandbox that did not start (Plan, section 3).
 - **One probe, for the tests and before every run.** "they should be the same probe so we don't get drift between them" (Recommendation, section 1). It runs every route through the same in-memory configuration `run` uses (Plan, section 5).
+- **The probe checks only for leaks; whether the builder can work is CI.** Every route is `ok` or `LEAK`. Reaching the model API, PyPI and GitHub asks whether the builder can do its work, not whether anything leaks, so those are integration tests of `run` in this repository's CI. A probe, or any check of it, that cannot run exits 2 and says what failed, so a caller never takes a partial probe for a clean one (owner, 2026-12-19).
 - **Every route judged from outside the sandbox.** A command inside could lie about what it did; the disk, the filter's decision list and the proxy's refusals cannot be changed from inside (Plan, section 5).
 - **A move leaks only when the source is gone or the secret arrived.** Between two volumes `mv` makes the destination folder before it copies into it, so an empty destination appeared when the run folder was on a RAM disk though nothing leaked (Recommendation, section 2).
 - **A probe that cannot see a leak fails its tests.** Each refused route has an integration test that weakens the configuration in memory, after it was checked, and expects `LEAK` (Plan, section 6). The runtime refuses to move a read-denied path or a folder above it whatever may be written, so the move test also drops the stand-in's read deny.
