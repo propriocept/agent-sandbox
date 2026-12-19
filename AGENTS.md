@@ -5,7 +5,8 @@ A TypeScript CLI run directly by Node 26, with no build step. Read `README.md` f
 ## Verify your work
 
 - `npm ci` once, then after every change `npm test`: `tsc --noEmit` (strict), then the unit tests under `test/*.test.ts` with `node --test`. Unit tests start no process.
-- `npm run test:integration` runs `test/integration/*.test.ts`, which start the sandbox for real. It must pass before you open a PR. It runs on macOS only.
+- Never run the integration tests (`npm run test:integration`, `node --test test/integration/...`) or anything else that starts a sandbox on your machine: they run only in CI. `test/integration/*.test.ts` start the sandbox for real; each file under `test/integration/` imports `./ci-only.ts` first, which throws unless `CI=true` (GitHub Actions sets it), and `npm run test:integration` refuses the same way. Push and read CI's results; CI must pass before a PR merges.
+- An integration test never uses `os.homedir()` or the real home: it takes a layout from `test/integration/helpers.ts`, with a fake home holding fake secrets and the checkout inside it, and passes that home to the launcher as `$HOME`.
 - A run has succeeded when it exits 0: `npm test; echo "exit=$?"`.
 - One test file: `node --test test/filter.test.ts`.
 

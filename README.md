@@ -66,4 +66,4 @@ Sources: **Plan** is `docs/research/2026-12-19-agent-sandbox-plan.md` and **Reco
 
 ## Development
 
-See `AGENTS.md`.
+Locally, people and agents run `npm test`: the typecheck and the unit tests, which start no sandbox. The integration tests under `test/integration/` start the sandbox for real and run only in CI: each file imports `test/integration/ci-only.ts` first, which refuses unless `CI=true` (GitHub Actions sets it), and `npm run test:integration` refuses the same way. They never use the real home: each test makes a fake one in a temp folder, with fake secrets in `.ssh`, `.aws`, `.config/gh`, `.claude` and `Library/Keychains` and the checkout and another worktree inside it, gives it to the launcher as `$HOME` and removes it afterwards. See `AGENTS.md`.
