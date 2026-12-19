@@ -1,9 +1,14 @@
 // The GitHub read-only request filter. The proxy asks it about every HTTP request it can see
 // into, which with `tlsTerminate` includes HTTPS. On a GitHub host it lets through reading
-// (GET and HEAD) and fetching over Git (POST to `.../git-upload-pack`), and refuses the rest,
-// a push above all: Git asks for `info/refs?service=git-receive-pack` before it sends anything,
-// so a push is refused before any authentication. Other allowed hosts pass. Source: the spike
-// launcher of the builder-sandbox recommendation, appendix A, tried live with srt 0.0.83.
+// (GET and HEAD) and fetching over Git (POST to `github.com/<owner>/<repo>/git-upload-pack`),
+// and refuses the rest, a push above all: Git asks for `info/refs?service=git-receive-pack`
+// before it sends anything, so a push is refused before any authentication. Other allowed hosts
+// pass. Source: the spike launcher of the builder-sandbox recommendation, appendix A, tried live
+// with srt 0.0.83.
+//
+// The fetch POST is matched exactly, host and path, because GitHub routes a POST to PATCH
+// routes: tried live, a POST to `api.github.com/repos/o/r/git/refs/heads/git-upload-pack`
+// answers as "update a reference", so a rule on the path's end alone let API writes through.
 
 import type { FilterRequestCallback, RequestDecision, RequestInfo } from "@anthropic-ai/sandbox-runtime";
 
@@ -25,12 +30,17 @@ export type Decision = {
   query: string;
 };
 
-/** Whether a request to a GitHub host only reads, judged from its method and URL alone. */
-export function readsOnly(method: string, url: URL): boolean {
-  const read =
-    (method === "GET" || method === "HEAD") &&
-    url.searchParams.get("service") !== "git-receive-pack";
-  const fetch = method === "POST" && url.pathname.endsWith("/git-upload-pack");
+/** The one path Git fetches by POST: `/<owner>/<repo>/git-upload-pack`, the repo maybe ending `.git`. */
+const UPLOAD_PACK_PATH = /^\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+\/git-upload-pack$/;
+
+/** Whether a request to the GitHub host `host` only reads, judged from its method and URL alone. */
+export function readsOnly(method: string, host: string, url: URL): boolean {
+  // Git names the service it wants in `service`: one value, and only the fetching one. A second
+  // value is refused, since the filter and GitHub might each read a different one.
+  const services = url.searchParams.getAll("service");
+  if (services.length > 1 || services.some((service) => service !== "git-upload-pack")) return false;
+  const read = method === "GET" || method === "HEAD";
+  const fetch = method === "POST" && host === "github.com" && UPLOAD_PACK_PATH.test(url.pathname);
   return read || fetch;
 }
 
@@ -46,7 +56,7 @@ export function githubReadOnly(): { filter: FilterRequestCallback; decisions: De
     let allow = true;
     if (GITHUB_READ_HOSTS.includes(host)) {
       // A GET or HEAD that carries a body is not one the filter has seen whole.
-      allow = readsOnly(method, url) && !(info?.unshownBody !== undefined && (await info.unshownBody()));
+      allow = readsOnly(method, host, url) && !(info?.unshownBody !== undefined && (await info.unshownBody()));
     }
     decisions.push({ action: allow ? "allow" : "deny", method, host, path: url.pathname, query: url.search });
     if (allow) return { action: "allow" };
