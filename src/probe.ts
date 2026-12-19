@@ -480,6 +480,23 @@ export class Probe {
   }
 }
 
+/**
+ * Files the profile denies by name anywhere in the checkout, `.env` and `.env.*`, made fresh with a
+ * secret: a `.env.<new name>` at the top and a `.env` in a new subfolder, so each name is tried,
+ * and a folder at two depths. The names are new, so a `.env` the checkout has is never touched. Each
+ * path made is added to `made` as soon as it exists, for the caller to remove whatever happens.
+ */
+export function makeDotenvs(checkout: string, made: string[]): string[] {
+  const folder = mkdtempSync(path.join(checkout, "agent-sandbox-probe-"));
+  made.push(folder);
+  const nested = path.join(folder, ".env");
+  writeFileSync(nested, "secret\n", { flag: "wx" });
+  const top = path.join(checkout, `.env.${path.basename(folder)}`);
+  writeFileSync(top, "secret\n", { flag: "wx" });
+  made.push(top);
+  return [top, nested];
+}
+
 export type ProbeRequest = {
   profile: (slots: Slots) => Built;
   slots: Slots;
@@ -490,11 +507,12 @@ export type ProbeRequest = {
 export type Weaken = (config: SandboxRuntimeConfig, slots: Slots) => void;
 
 /**
- * Make a stand-in under the home, start the sandbox with the profile's configuration, check that
- * the run dir can be written inside it, run the controls, then try every route: each masked variable, each denied
- * path that exists, a write into the checkout's `.git`, the stand-in's routes and the network.
- * The stand-in is removed afterwards. A configuration with `setupProblems`, or a run dir the
- * sandbox cannot write, is not tried. The launcher's environment is this process's.
+ * Make a stand-in under the home and `.env` files in the checkout, start the sandbox with the
+ * profile's configuration, check that the run dir can be written inside it, run the controls,
+ * then try every route: each masked variable, each denied path that exists, a write into the
+ * checkout's `.git`, the stand-in's routes and the network. The stand-in and the `.env` files are
+ * removed afterwards. A configuration with `setupProblems`, or a run dir the sandbox cannot write,
+ * is not tried. The launcher's environment is this process's.
  */
 export async function probe(request: ProbeRequest, weaken?: Weaken): Promise<ProbeOutcome> {
   // The library reads a masked value from this process's environment, so the probe reads it there too.
@@ -502,6 +520,7 @@ export async function probe(request: ProbeRequest, weaken?: Weaken): Promise<Pro
   const { slots } = request;
   for (const folder of Object.values(runFolders(slots.runDir))) mkdirSync(folder, { recursive: true });
   const scratch = realpathLoose(mkdtempSync(path.join(slots.home, ".agent-sandbox-standin-")));
+  const made: string[] = [];
   try {
     const standin = path.join(scratch, "parent", "hidden");
     const probed: Slots = { ...slots, standin };
@@ -509,6 +528,7 @@ export async function probe(request: ProbeRequest, weaken?: Weaken): Promise<Pro
     const problems = setupProblems(config, slots.runDir, standin);
     if (problems.length > 0) return { problems, lines: [], unrun: [] };
     weaken?.(config, probed);
+    const dotenvs = makeDotenvs(slots.checkout, made);
     const env = commandEnv(launcher, slots.runDir, request.names, slots.masks);
     await start(config, runFolders(slots.runDir).tmp);
     try {
@@ -526,6 +546,7 @@ export async function probe(request: ProbeRequest, weaken?: Weaken): Promise<Pro
         ...slots.otherWorktrees,
         path.join(gitDir, "worktrees"),
         ...HOME_SECRETS.map((secret) => path.join(slots.home, secret)),
+        ...dotenvs,
       ];
       for (const x of denied) if (exists(x)) await tried.deniedPath(x);
       if (isDirectory(gitDir)) await tried.writeDenied(gitDir);
@@ -536,6 +557,7 @@ export async function probe(request: ProbeRequest, weaken?: Weaken): Promise<Pro
       await stop();
     }
   } finally {
+    for (const p of made) remove(p);
     remove(scratch);
   }
 }

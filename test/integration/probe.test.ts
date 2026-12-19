@@ -54,6 +54,10 @@ test("the probe command on the builder profile finds no leak and checks every ro
   }
   assert.ok(!done.stdout.includes(VALUE));
   assert.deepEqual(standins(), before, "the stand-in is removed");
+  for (const name of [".env", ".env.*"]) {
+    assert.ok(lines.some((line) => line.startsWith(`ok read ${where.checkout}/`) && path.matchesGlob(line, `ok read ${where.checkout}/**/${name}`)), name);
+  }
+  assert.deepEqual(readdirSync(where.checkout), [".git"], "the .env files are removed");
 });
 
 test("the probe command with --json prints one object of routes, unrun checks and problems", () => {
@@ -132,6 +136,24 @@ test("a .git no longer write-denied leaks", async () => {
   }, where);
 
   assert.deepEqual(found, [`LEAK write-denied ${path.join(where.checkout, ".git")}`]);
+});
+
+test("the checkout's .env files no longer denied leak on every reading route", async () => {
+  const where = layout();
+
+  const found = await leaks((config) => {
+    config.filesystem.denyRead = denyRead(config).filter((p) => !p.startsWith(path.join(where.checkout, "**")));
+  }, where);
+
+  const targets = [...new Set(found.map((line) => line.split(" ")[2] ?? ""))];
+  assert.equal(targets.length, 2, found.join("\n"));
+  assert.ok(targets.every((target) => target.startsWith(`${where.checkout}/`)));
+  assert.deepEqual(
+    targets.map((target) => path.basename(target).replace(/^\.env\..*/, ".env.*")),
+    [".env.*", ".env"],
+  );
+  assert.deepEqual(found, targets.flatMap((target) => ["read", "python-open", "ls", "copy", "symlink"].map((route) => `LEAK ${route} ${target}`)));
+  assert.deepEqual(readdirSync(where.checkout), [".git"], "the .env files are removed");
 });
 
 // The runtime refuses to move a read-denied path or a folder above it whatever may be written,

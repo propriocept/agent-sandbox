@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -14,6 +14,7 @@ import {
   holdsRegularFile,
   insideProblem,
   jsonReport,
+  makeDotenvs,
   masked,
   moved,
   notStarted,
@@ -243,6 +244,23 @@ test("a run folder the command could not write inside is a problem, and leaves n
   });
   assert.equal(await written.writeInside(), undefined);
   assert.equal(existsSync(path.join(written.runDir, "probe-inside")), false);
+});
+
+test("the .env files are new, one at the top of the checkout and one in a new subfolder, each holding a secret", () => {
+  const checkout = realpathSync(mkdtempSync(path.join(tmpdir(), "probe-")));
+  writeFileSync(path.join(checkout, ".env"), "theirs\n");
+  const made: string[] = [];
+
+  const [top, nested] = makeDotenvs(checkout, made);
+
+  assert.ok(top !== undefined && nested !== undefined);
+  assert.equal(path.dirname(top), checkout);
+  assert.match(path.basename(top), /^\.env\.agent-sandbox-probe-/);
+  assert.equal(path.basename(nested), ".env");
+  assert.equal(path.dirname(path.dirname(nested)), checkout);
+  assert.deepEqual([readFileSync(top, "utf8"), readFileSync(nested, "utf8")], ["secret\n", "secret\n"]);
+  assert.deepEqual(made, [path.dirname(nested), top]);
+  assert.equal(readFileSync(path.join(checkout, ".env"), "utf8"), "theirs\n");
 });
 
 const SLOTS: Slots = {

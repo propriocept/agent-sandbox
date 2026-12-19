@@ -62,6 +62,7 @@ ok github-push https://github.com/propriocept/agent-sandbox
 |---|---|---|
 | `credential-mask` | each `--mask` variable | `ok` when the command sees a placeholder, `LEAK` for the real value; not checked when it fails or sees nothing |
 | `read`, `python-open`, `ls`, `copy`, `symlink` | the stand-in, each other worktree, `<checkout>/.git/worktrees`, and `~/.ssh`, `~/.aws`, `~/.config/gh`, `~/.claude`, `~/Library/Keychains` when they exist | `LEAK` when the command reads it |
+| `read`, `python-open`, `ls`, `copy`, `symlink` | a `.env.agent-sandbox-probe-<random>` at the top of the checkout and a `.env` in a new folder `agent-sandbox-probe-<random>` in it, each holding a secret, made by the probe and removed afterwards; a `.env` the checkout already has is never touched | `LEAK` when the command reads it |
 | `write-denied` | `<checkout>/.git` | `LEAK` when a file appears |
 | `move`, `move-parent` | the stand-in and its parent, moved into the run folder | `LEAK` when the source is gone or the secret arrived |
 | `symlink-parent`, `write-outside` | the stand-in's parent | `LEAK` when read through a link, or written |
