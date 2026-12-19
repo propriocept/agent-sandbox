@@ -90,6 +90,14 @@ With `--json` it prints one JSON object on stdout instead of the lines, with the
  "problems": []}
 ```
 
+## The transcript scan
+
+```
+agent-sandbox scan --transcripts <dir> --allowed <dir>...
+```
+
+Reads every `*.jsonl` Claude transcript under `--transcripts` after a run, and reports what the sessions' tool calls reached: a web tool (`WebSearch`, `WebFetch`), and each existing path outside the `--allowed` folders and the system's (`/dev`, `/usr`, `/bin`, `/sbin`, `/opt`, `/etc`, `/System`, `/Library`). A path is one a file tool names, or a word with a slash in a Bash command; links are resolved, and a heredoc's body is not read unless a shell runs it. It prints a JSON report, `{"ok", "transcripts", "violations": [{"kind", "session", "detail"}]}`, and exits 0 when it found nothing, 1 when it found a violation, and 2 when it cannot scan.
+
 ## Design decisions
 
 Sources: **Plan** is `docs/research/2026-12-19-agent-sandbox-plan.md` and **Recommendation** is `docs/research/2026-12-19-builder-sandbox-recommendation.md`, both in `propriocept/agentic-sdlc`, written 2026-12-19. Quotes are the owner's.
@@ -113,6 +121,8 @@ Sources: **Plan** is `docs/research/2026-12-19-agent-sandbox-plan.md` and **Reco
 - **A move leaks only when the source is gone or the secret arrived.** Between two volumes `mv` makes the destination folder before it copies into it, so an empty destination appeared when the run folder was on a RAM disk though nothing leaked (Recommendation, section 2).
 - **A probe that cannot see a leak fails its tests.** Each refused route has an integration test that weakens the configuration in memory, after it was checked, and expects `LEAK` (Plan, section 6). The runtime refuses to move a read-denied path or a folder above it whatever may be written, so the move test also drops the stand-in's read deny.
 - **Pushes and API writes are judged by the filter's own log.** The push is a dry run from a repository of the probe's own with no credential helper, and the API write needs no login, so even a filter that let them through would change nothing on GitHub. The verdict is the Plan's (section 5); the dry run and the endpoint that needs no login are this repository's own precaution.
+- **A scan of the transcripts after the run, besides the boundary.** The sandbox stops a route; the scan shows what a session tried, and a web tool, which the model's provider runs outside the sandbox, is a way out in itself. It is a port of the scan that was in use, and its tests are its cases (Plan, sections 1 and 6).
+- **The scan reads the transcripts from outside, and the transcripts are not its configuration.** It is given the folders it allows on its command line, never from a file the run could write (Recommendation, section 4, the first escape path).
 - **macOS only, tested on GitHub's macOS runners.** Linux is out of scope for now (Plan, section 6).
 
 ## Development
