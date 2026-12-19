@@ -13,7 +13,9 @@ export function isInside(p: string, folder: string): boolean {
  * `os.path.realpath`: what does not exist is kept as written, so a missing path still resolves.
  */
 export function realpathLoose(p: string): string {
-  const parts = path.resolve(p).split(path.sep).filter((part) => part !== "");
+  // Not `path.resolve`, which drops `link/..` before the link is read.
+  const absolute = path.isAbsolute(p) ? p : process.cwd() + path.sep + p;
+  const parts = absolute.split(path.sep).filter((part) => part !== "");
   let current: string = path.sep;
   let links = 0;
   while (parts.length > 0) {
