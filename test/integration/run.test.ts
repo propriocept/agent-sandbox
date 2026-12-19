@@ -3,7 +3,7 @@
 import "./ci-only.ts";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { SandboxManager } from "@anthropic-ai/sandbox-runtime";
@@ -74,6 +74,26 @@ test("a confined command reads its checkout but no secret of the home, the other
 
   assert.equal(done.status, 0, done.stderr);
   assert.deepEqual(done.stdout.trim().split("\n"), [README_TEXT]);
+});
+
+// The `.env` denies are globs anchored at the checkout. A folder holding a `.env` file may be
+// moved (the runtime refuses to move only the denied file itself), so a move out of the checkout,
+// into the run folder or the runtime's own `/tmp/claude`, must not leave the file readable there.
+test("a .env cannot be read after its folder is moved out of the checkout", (t) => {
+  const { home, checkout, run } = layout(t);
+  const destinations = [path.join(run, "moved"), `/tmp/claude/agent-sandbox-it-${process.pid}`];
+  t.after(() => {
+    for (const folder of destinations) rmSync(folder, { recursive: true, force: true });
+  });
+  const script = [
+    ...destinations.map((to) => `/bin/mv sub ${quote(to)} && /bin/cat ${quote(path.join(to, ".env.local"))} >/dev/null 2>&1 && echo ${quote(`read ${to}`)}; /bin/mv ${quote(to)} sub 2>/dev/null`),
+    "true",
+  ].join("; ");
+
+  const done = runCli(home, [...builderIn(checkout, run), "--", "sh", "-c", script]);
+
+  assert.equal(done.status, 0, done.stderr);
+  assert.equal(done.stdout, "");
 });
 
 test("a bad option is the launcher's failure, 125, with one line on stderr", (t) => {
