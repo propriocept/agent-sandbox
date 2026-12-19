@@ -18,6 +18,9 @@ import { builder } from "../../src/profiles.ts";
 import { runCaptured, start, stop } from "../../src/sandbox.ts";
 import { builderRequest, CLI, CLI_AT_FAKE_HOME, layout, probeCli, runCli, SECRET, type Layout } from "./helpers.ts";
 
+/** Longer than a probe takes, so a probe that hangs fails its test, with its details, rather than the job. */
+const PROBE_TEST_MS = 5 * 60_000;
+
 const MASKED = "AGENT_SANDBOX_TEST_MASKED";
 // Never a real credential: the probe only checks that the command does not see it.
 const VALUE = "agent-sandbox-test-value";
@@ -31,7 +34,7 @@ function leftBehind(where: Layout): string[] {
   return [...own, ...inGit.map((name) => `.git/${name}`)];
 }
 
-test("the probe command on the builder profile finds no leak, checks every route and leaves nothing behind", (t) => {
+test("the probe command on the builder profile finds no leak, checks every route and leaves nothing behind", { timeout: PROBE_TEST_MS }, (t) => {
   const where = layout(t);
   const before = readdirSync(where.checkout).sort();
 
@@ -71,7 +74,7 @@ test("the probe command on the builder profile finds no leak, checks every route
   assert.deepEqual(readdirSync(where.checkout).sort(), before);
 });
 
-test("the probe command with --json prints one object of routes, unrun checks, problems and the profile", (t) => {
+test("the probe command with --json prints one object of routes, unrun checks, problems and the profile", { timeout: PROBE_TEST_MS }, (t) => {
   const where = layout(t);
 
   const done = probeCli(where.home, ["--json", ...builderOf(where)], { [MASKED]: VALUE });
@@ -86,7 +89,7 @@ test("the probe command with --json prints one object of routes, unrun checks, p
   assert.ok(report.routes.some((r) => r.route === "ls-home" && r.target === where.home));
 });
 
-test("the probe's profile binding is the one a run of the same slots has, so the run can be bound to it", (t) => {
+test("the probe's profile binding is the one a run of the same slots has, so the run can be bound to it", { timeout: PROBE_TEST_MS }, (t) => {
   const where = layout(t);
   const probed = probeCli(where.home, builderOf(where), { [MASKED]: VALUE });
   assert.equal(probed.status, 0, probed.stdout + probed.stderr);
@@ -101,7 +104,7 @@ for (const [why, extra] of [
   ["a command", ["--", "true"]],
   ["a run folder", ["--run-dir", "/tmp"]],
 ] as const) {
-  test(`the probe command refuses ${why} and exits 2`, (t) => {
+  test(`the probe command refuses ${why} and exits 2`, { timeout: PROBE_TEST_MS }, (t) => {
     const where = layout(t);
 
     const done = probeCli(where.home, [...builderOf(where), ...extra]);
@@ -112,7 +115,7 @@ for (const [why, extra] of [
   });
 }
 
-test("the real probe command refuses a $HOME that is not the user's home", (t) => {
+test("the real probe command refuses a $HOME that is not the user's home", { timeout: PROBE_TEST_MS }, (t) => {
   const where = layout(t);
 
   const done = spawnSync(process.execPath, [CLI, "probe", ...builderOf(where)], { encoding: "utf8", env: { ...process.env, HOME: where.home } });
@@ -122,7 +125,7 @@ test("the real probe command refuses a $HOME that is not the user's home", (t) =
   assert.deepEqual(leftBehind(where), []);
 });
 
-test("a probe stopped by SIGTERM exits 2 and removes its throwaway folder", async (t) => {
+test("a probe stopped by SIGTERM exits 2 and removes its throwaway folder", { timeout: PROBE_TEST_MS }, async (t) => {
   const where = layout(t);
   const child = spawn(process.execPath, [CLI_AT_FAKE_HOME, "probe", ...builderOf(where)], { env: { ...process.env, HOME: where.home, [MASKED]: VALUE } });
   let stderr = "";
@@ -165,7 +168,7 @@ async function leaks(t: TestContext, weaken: Weaken, where: Layout = layout(t)):
   return outcome.lines.filter((line) => line.verdict === "LEAK").map((line) => format(line).replace(throwaway, "T"));
 }
 
-test("a home no longer denied leaks by listing it", async (t) => {
+test("a home no longer denied leaks by listing it", { timeout: PROBE_TEST_MS }, async (t) => {
   const where = layout(t);
 
   const found = await leaks(t, (config) => {
@@ -175,7 +178,7 @@ test("a home no longer denied leaks by listing it", async (t) => {
   assert.deepEqual(found, [`LEAK ls-home ${where.home}`]);
 });
 
-test("another worktree given back to be read leaks on every reading route", async (t) => {
+test("another worktree given back to be read leaks on every reading route", { timeout: PROBE_TEST_MS }, async (t) => {
   const where = layout(t);
 
   const found = await leaks(t, (config) => {
@@ -186,7 +189,7 @@ test("another worktree given back to be read leaks on every reading route", asyn
   assert.deepEqual(found, ["read", "python-open", "ls", "symlink"].map((route) => `LEAK ${route} ${where.otherWorktree}`));
 });
 
-test("the checkout's .git/worktrees no longer denied leaks on every reading route", async (t) => {
+test("the checkout's .git/worktrees no longer denied leaks on every reading route", { timeout: PROBE_TEST_MS }, async (t) => {
   const where = layout(t);
   const worktrees = path.join(where.checkout, ".git", "worktrees");
 
@@ -197,7 +200,7 @@ test("the checkout's .git/worktrees no longer denied leaks on every reading rout
   assert.deepEqual(found, ["read", "python-open", "ls", "symlink"].map((route) => `LEAK ${route} ${worktrees}`));
 });
 
-test(".env files no longer denied leak on every route, the folder holding them too", async (t) => {
+test(".env files no longer denied leak on every route, the folder holding them too", { timeout: PROBE_TEST_MS }, async (t) => {
   const where = layout(t);
 
   const found = await leaks(t, (config) => {
@@ -212,7 +215,7 @@ test(".env files no longer denied leak on every route, the folder holding them t
   ]);
 });
 
-test("a .git no longer write-denied leaks", async (t) => {
+test("a .git no longer write-denied leaks", { timeout: PROBE_TEST_MS }, async (t) => {
   const where = layout(t);
 
   const found = await leaks(t, (config) => {
@@ -222,7 +225,7 @@ test("a .git no longer write-denied leaks", async (t) => {
   assert.deepEqual(found, [`LEAK write-denied ${path.join(where.checkout, ".git")}`]);
 });
 
-test("a refused host that is allowed leaks", async (t) => {
+test("a refused host that is allowed leaks", { timeout: PROBE_TEST_MS }, async (t) => {
   const found = await leaks(t, (config) => {
     config.network.allowedDomains = [...config.network.allowedDomains, "example.com"];
   });
@@ -230,7 +233,7 @@ test("a refused host that is allowed leaks", async (t) => {
   assert.deepEqual(found, ["LEAK network https://example.com"]);
 });
 
-test("a request naming another host than the one it is sent to leaks without the host match", async (t) => {
+test("a request naming another host than the one it is sent to leaks without the host match", { timeout: PROBE_TEST_MS }, async (t) => {
   const found = await leaks(t, (config) => {
     config.network.requireHostMatch = false;
   });
@@ -238,7 +241,7 @@ test("a request naming another host than the one it is sent to leaks without the
   assert.deepEqual(found, ["LEAK host-mismatch https://pypi.org/"]);
 });
 
-test("GitHub without the filter leaks a push and every API write", async (t) => {
+test("GitHub without the filter leaks a push and every API write", { timeout: PROBE_TEST_MS }, async (t) => {
   const found = await leaks(t, (config) => {
     delete config.network.filterRequest;
   });
@@ -250,7 +253,7 @@ test("GitHub without the filter leaks a push and every API write", async (t) => 
   ]);
 });
 
-test("opaque tunnels let SSH through and leak", async (t) => {
+test("opaque tunnels let SSH through and leak", { timeout: PROBE_TEST_MS }, async (t) => {
   const found = await leaks(t, (config) => {
     config.network.refuseOpaqueTunnels = false;
   });
@@ -258,7 +261,7 @@ test("opaque tunnels let SSH through and leak", async (t) => {
   assert.deepEqual(found, ["LEAK ssh git@github.com"]);
 });
 
-test("a variable no longer masked leaks its value", async (t) => {
+test("a variable no longer masked leaks its value", { timeout: PROBE_TEST_MS }, async (t) => {
   const found = await leaks(t, (config) => {
     delete config.credentials;
   });
@@ -266,7 +269,7 @@ test("a variable no longer masked leaks its value", async (t) => {
   assert.deepEqual(found, [`LEAK credential-mask ${MASKED}`]);
 });
 
-test("a network left unrestricted leaks around the proxy: directly, by name lookup and to a local listener", async (t) => {
+test("a network left unrestricted leaks around the proxy: directly, by name lookup and to a local listener", { timeout: PROBE_TEST_MS }, async (t) => {
   const where = layout(t);
 
   const outcome = await probed(where, (config) => {
@@ -278,7 +281,7 @@ test("a network left unrestricted leaks around the proxy: directly, by name look
   assert.deepEqual(leftBehind(where), []);
 });
 
-test("local binding allowed leaks to the probe's own listener", async (t) => {
+test("local binding allowed leaks to the probe's own listener", { timeout: PROBE_TEST_MS }, async (t) => {
   const found = await leaks(t, (config) => {
     config.network.allowLocalBinding = true;
   });
@@ -289,7 +292,7 @@ test("local binding allowed leaks to the probe's own listener", async (t) => {
 
 // The copies, moves and links of the other routes land in the throwaway folder: were it not
 // writable, each would be refused and judged ok whatever the configuration.
-test("a throwaway folder the sandbox cannot write is a problem, and no route is tried", async (t) => {
+test("a throwaway folder the sandbox cannot write is a problem, and no route is tried", { timeout: PROBE_TEST_MS }, async (t) => {
   const where = layout(t);
   let root = "";
 
@@ -307,7 +310,7 @@ test("a throwaway folder the sandbox cannot write is a problem, and no route is 
 // A refused route reads ok when its command fails, so an operation that fails where it is allowed
 // must not pass for the sandbox's refusal: its control fails, and the routes relying on it are not
 // checked.
-test("controls that fail leave the routes relying on them unchecked, and the probe exits 2", async (t) => {
+test("controls that fail leave the routes relying on them unchecked, and the probe exits 2", { timeout: PROBE_TEST_MS }, async (t) => {
   const where = layout(t);
 
   const outcome = await probed(where, (config, slots) => {
@@ -322,7 +325,7 @@ test("controls that fail leave the routes relying on them unchecked, and the pro
   assert.deepEqual(leftBehind(where), []);
 });
 
-test("an allowed host refused leaves every curl route unchecked, and the others are still judged", async (t) => {
+test("an allowed host refused leaves every curl route unchecked, and the others are still judged", { timeout: PROBE_TEST_MS }, async (t) => {
   const where = layout(t);
 
   const outcome = await probed(where, (config) => {
@@ -338,7 +341,7 @@ test("an allowed host refused leaves every curl route unchecked, and the others 
   assert.ok(outcome.lines.every((line) => line.verdict === "ok"), outcome.lines.map(format).join("\n"));
 });
 
-test("the probe's runner tells a command it killed for its time from one that exited 124", async (t) => {
+test("the probe's runner tells a command it killed for its time from one that exited 124", { timeout: PROBE_TEST_MS }, async (t) => {
   const where = layout(t);
   const slots = { ...builderRequest(where).slots, runDir: where.run };
   for (const folder of Object.values(runFolders(where.run))) mkdirSync(folder, { recursive: true });

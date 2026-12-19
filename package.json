@@ -14,7 +14,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "tsc --noEmit && node --test 'test/*.test.ts'",
-    "test:integration": "node test/integration/ci-only.ts && node --test 'test/integration/*.test.ts'"
+    "test:integration": "node test/integration/ci-only.ts && node --test --test-force-exit 'test/integration/*.test.ts'"
   },
   "dependencies": {
     "@anthropic-ai/sandbox-runtime": "0.0.83"

@@ -146,6 +146,9 @@ export async function runInherited(command: string, env: Record<string, string>,
   });
 }
 
+/** How long a captured command killed for its time may keep its output open before it is given up on. */
+const KILL_GRACE_MS = 5_000;
+
 /** The process groups of the captured commands still running, which `killRunning` ends. */
 const running = new Set<number>();
 
@@ -175,24 +178,29 @@ export async function runCaptured(command: string, env: Record<string, string>, 
   child.stdout.on("data", (chunk: Buffer) => (stdout += chunk.toString()));
   child.stderr.on("data", (chunk: Buffer) => (stderr += chunk.toString()));
   let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    try {
-      if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL");
-    } catch {
-      child.kill("SIGKILL");
-    }
-  }, timeoutMs);
+  let grace: NodeJS.Timeout | undefined;
   return new Promise((resolve) => {
-    child.on("error", (error) => {
+    const done = (result: Result) => {
       clearTimeout(timer);
+      clearTimeout(grace);
       if (pid !== undefined) running.delete(pid);
-      resolve({ code: 127, stdout, stderr: stderr + String(error), timedOut });
-    });
-    child.on("close", (code, signal) => {
-      clearTimeout(timer);
-      if (pid !== undefined) running.delete(pid);
-      resolve({ code: timedOut ? 124 : exitCode(code, signal), stdout, stderr, timedOut });
-    });
+      resolve(result);
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL");
+      } catch {
+        child.kill("SIGKILL");
+      }
+      // A process that left the group can hold the pipes open after the kill: stop waiting for them.
+      grace = setTimeout(() => {
+        child.stdout.destroy();
+        child.stderr.destroy();
+        done({ code: 124, stdout, stderr, timedOut });
+      }, KILL_GRACE_MS);
+    }, timeoutMs);
+    child.on("error", (error) => done({ code: 127, stdout, stderr: stderr + String(error), timedOut }));
+    child.on("close", (code, signal) => done({ code: timedOut ? 124 : exitCode(code, signal), stdout, stderr, timedOut }));
   });
 }

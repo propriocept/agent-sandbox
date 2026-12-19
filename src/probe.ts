@@ -19,7 +19,7 @@
 // never moving anything back, and stops on a link where it made a folder.
 
 import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { createServer, type Server } from "node:net";
+import { createServer, type Server, type Socket } from "node:net";
 import path from "node:path";
 import type { SandboxRuntimeConfig } from "@anthropic-ai/sandbox-runtime";
 import { profileBinding } from "./binding.ts";
@@ -473,8 +473,11 @@ export type Listener = { port: number; connections: () => number; close: () => P
 
 export async function listen(): Promise<Listener> {
   let count = 0;
+  const sockets = new Set<Socket>();
   const server: Server = createServer((socket) => {
     count += 1;
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
     socket.end("HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n");
   });
   await new Promise<void>((resolve, reject) => {
@@ -486,7 +489,11 @@ export async function listen(): Promise<Listener> {
   return {
     port: address.port,
     connections: () => count,
-    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    close: () =>
+      new Promise<void>((resolve) => {
+        for (const socket of sockets) socket.destroy();
+        server.close(() => resolve());
+      }),
   };
 }
 
