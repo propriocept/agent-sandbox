@@ -4,19 +4,24 @@
 //     -- <command...>
 //
 // `run` exits with the command's own code, or 125 with one line on stderr when the launcher
-// itself fails: a bad option, or a sandbox that does not start.
+// itself fails: a platform other than macOS, a bad option, a run folder it cannot make, or a
+// sandbox that does not start.
 
 import { mkdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { parseArgs } from "node:util";
 import { commandEnv, envProblems, runFolders } from "./env.ts";
+import { platformProblem } from "./platform.ts";
 import { PROFILES, slotProblems, type Built, type Slots } from "./profiles.ts";
 import { runInherited, start, stop } from "./sandbox.ts";
 import { quoteAll } from "./shell.ts";
 
 export const LAUNCHER_FAILED = 125;
 
-export class UsageError extends Error {}
+/** A failure of the launcher itself, before the sandbox starts. */
+export class LauncherError extends Error {}
+
+export class UsageError extends LauncherError {}
 
 const SLOT_OPTIONS = {
   profile: { type: "string" },
@@ -73,23 +78,40 @@ export function parseRequest(args: string[], launcher: Readonly<Record<string, s
   return { profile, slots, names, command: positionals };
 }
 
-/** Make the run folder's home, temp folder and cache. */
+/** Make the run folder's home, temp folder and cache, raising a `LauncherError` when one cannot be made. */
 export function makeRunFolders(runDir: string): void {
-  for (const folder of Object.values(runFolders(runDir))) mkdirSync(folder, { recursive: true });
+  for (const folder of Object.values(runFolders(runDir))) {
+    try {
+      mkdirSync(folder, { recursive: true });
+    } catch (error) {
+      throw new LauncherError(`cannot make ${folder}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+}
+
+/**
+ * Everything `run` does before the sandbox starts: check the platform, read the request and make
+ * the run folder's own folders. Each failure is raised as a `LauncherError`.
+ */
+export function prepare(args: string[], launcher: Readonly<Record<string, string | undefined>>, platform: string): Request {
+  const problem = platformProblem(platform);
+  if (problem !== undefined) throw new LauncherError(problem);
+  const request = parseRequest(args, launcher);
+  if (request.command.length === 0) throw new UsageError("no command after --");
+  makeRunFolders(request.slots.runDir);
+  return request;
 }
 
 async function run(args: string[]): Promise<number> {
   let request: Request;
   try {
-    request = parseRequest(args, process.env);
-    if (request.command.length === 0) throw new UsageError("no command after --");
+    request = prepare(args, process.env, process.platform);
   } catch (error) {
-    if (!(error instanceof UsageError)) throw error;
+    if (!(error instanceof LauncherError)) throw error;
     console.error(`agent-sandbox run: ${error.message}`);
     return LAUNCHER_FAILED;
   }
   const { slots } = request;
-  makeRunFolders(slots.runDir);
   const env = commandEnv(process.env, slots.runDir, request.names, slots.masks);
   try {
     await start(request.profile(slots).config, runFolders(slots.runDir).tmp);

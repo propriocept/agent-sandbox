@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { parseRequest, UsageError } from "../src/cli.ts";
+import { LauncherError, parseRequest, prepare, UsageError } from "../src/cli.ts";
 import { quote, quoteAll, split, SplitError } from "../src/shell.ts";
 
 function layout(): { root: string; checkout: string; run: string } {
@@ -48,6 +48,38 @@ test("a request naming the home as a tool folder is a usage error naming it", ()
     () => parseRequest(["--profile", "builder", "--checkout", checkout, "--run-dir", run, "--tool-dir", home], {}),
     { message: `--tool-dir ${home} is the home, a folder above it or /` },
   );
+});
+
+test("preparing a run makes the run folder's home, temp folder and cache", () => {
+  const { checkout, run } = layout();
+
+  const request = prepare(["--profile", "builder", "--checkout", checkout, "--run-dir", run, "--", "true"], {}, "darwin");
+
+  assert.deepEqual(request.command, ["true"]);
+  for (const folder of ["home", "tmp", "cache"]) assert.ok(existsSync(path.join(run, folder)), folder);
+});
+
+test("a run folder whose home cannot be made is the launcher's failure, naming it", () => {
+  const { checkout, run } = layout();
+  writeFileSync(path.join(run, "home"), "");
+
+  assert.throws(
+    () => prepare(["--profile", "builder", "--checkout", checkout, "--run-dir", run, "--", "true"], {}, "darwin"),
+    (error: unknown) => error instanceof LauncherError && !(error instanceof UsageError) && error.message.startsWith(`cannot make ${path.join(run, "home")}: `),
+  );
+});
+
+test("a request with no command is a usage error", () => {
+  const { checkout, run } = layout();
+
+  assert.throws(
+    () => prepare(["--profile", "builder", "--checkout", checkout, "--run-dir", run], {}, "darwin"),
+    (error: unknown) => error instanceof UsageError && error.message === "no command after --",
+  );
+});
+
+test("a platform other than macOS is the launcher's failure before the request is read", () => {
+  assert.throws(() => prepare([], {}, "linux"), (error: unknown) => error instanceof LauncherError && error.message === "agent-sandbox runs on macOS only, not on linux");
 });
 
 test("a quoted word reads back as itself", () => {

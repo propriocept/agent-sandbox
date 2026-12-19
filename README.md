@@ -28,7 +28,7 @@ agent-sandbox run --profile builder --checkout <dir> --run-dir <dir>
 - `--mask NAME`: a variable copied from the launcher's environment, which the command sees as a placeholder. The sandbox's proxy puts the real value back only in requests to the model API.
 - `--env NAME`: a variable copied from the launcher's environment as it is.
 
-The command runs in the checkout. `run` exits with the command's own exit code, or with 125 and one line on stderr when the launcher itself fails (a bad option, or a sandbox that does not start).
+The command runs in the checkout. `run` exits with the command's own exit code, or with 125 and one line on stderr when the launcher itself fails (a platform other than macOS, a bad option, a run folder it cannot make, or a sandbox that does not start).
 
 Run it from a clone with `node src/cli.ts`, after `npm ci --ignore-scripts`.
 
@@ -62,7 +62,7 @@ Sources: **Plan** is `docs/research/2026-12-19-agent-sandbox-plan.md` and **Reco
 - **`.git` readable, not writable.** History stays usable (`git status`, `log`, `diff`, `blame`, `show`), while the command can plant no hook or configuration that Git outside the sandbox would run (Recommendation, section 2).
 - **The command's environment is built, not inherited.** Only variables that cannot hold a secret are kept, so no token the launcher happens to hold reaches the command. `TMPPREFIX` is set because zsh ignores `TMPDIR` for its heredoc files (Plan, section 3).
 - **Exit 125 for the launcher's own failure.** Any other code is the command's own, so a caller can tell a failing command from a sandbox that did not start (Plan, section 3).
-- **macOS only, tested on GitHub's macOS runners.** Linux is out of scope for now (Plan, section 6).
+- **macOS only, tested on GitHub's macOS runners.** Linux is out of scope for now (Plan, section 6). `run` refuses another platform with 125 rather than start a sandbox whose profile nobody has checked there.
 
 ## Development
 
