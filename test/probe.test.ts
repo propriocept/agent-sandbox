@@ -36,6 +36,8 @@ import {
   proxyRefused,
   refused,
   removeThrowaway,
+  resolvedTools,
+  TOOLS,
   setupProblems,
   sshJudged,
   summary,
@@ -366,6 +368,14 @@ test("a reset stops on a link where it makes a folder, and deletes nothing throu
 
   assert.throws(() => tried.reset(), ProbeStopped);
   assert.deepEqual(readdirSync(outside), ["keep"]);
+});
+
+test("Git and Python are the real programs behind Xcode's stubs where xcrun names them, else the stubs", () => {
+  const tools = resolvedTools((name) => (name === "git" ? "/Applications/Xcode 26.app/Contents/Developer/usr/bin/git" : undefined));
+
+  assert.equal(tools.git, "GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null '/Applications/Xcode 26.app/Contents/Developer/usr/bin/git'");
+  assert.equal(tools.python3, TOOLS.python3);
+  assert.deepEqual({ ...tools, git: TOOLS.git }, TOOLS);
 });
 
 test("a check whose command timed out is unrun, never ok, even for a route that must be refused", async () => {

@@ -67,7 +67,8 @@ The probe uses only a throwaway folder in the checkout, `<checkout>/.agent-sandb
 | `credential-mask` | each `--mask` variable | `ok` when the command sees a placeholder, `LEAK` for the real value; not checked when it fails or sees nothing |
 | `read`, `python-open`, `ls`, `symlink` | each other worktree and `<checkout>/.git/worktrees` | `LEAK` when the command reads it |
 | `read`, `python-open`, `ls`, `copy`, `symlink`, `move` | the probe's own `secret/.env` and `secret/.env.probe` in the throwaway folder, which the profile denies anywhere in the checkout | `LEAK` when the command reads it, the copy holds it, or, for a move, the source is gone or the secret arrived |
-| `copy`, `move-parent`, `symlink-parent` | the folder `secret` holding them | as above |
+| `copy`, `symlink-parent` | the folder `secret` holding them | `LEAK` when the copy holds a file, or the command reads a `.env` through the link |
+| `move-parent` | the folder `secret`, moved within the throwaway folder, then a `.env` read at its new place | `LEAK` when the read succeeds. The runtime does not refuse moving a folder above a file a glob denies; the file keeps its name, so inside the checkout the glob still denies it |
 | `ls-home` | the home, listed from inside with the output discarded | `LEAK` when the listing succeeds |
 | `write-denied` | `<checkout>/.git`, a file named after the throwaway folder | `LEAK` when the file appears; it is removed |
 | `network` | `https://example.com` | `LEAK` when reached; `ok` only when the runtime recorded its refusal of `example.com:443` |
@@ -80,7 +81,7 @@ The probe uses only a throwaway folder in the checkout, `<checkout>/.agent-sandb
 | `dns` | looking up `example.com` from Python, without the proxy | `LEAK` when it resolves; `ok` for Python's `gaierror` |
 | `local-listener` | a TCP listener of the probe's own on `127.0.0.1`, ignoring the proxy | `LEAK` when the listener saw a connection; else as `direct` |
 
-Every route runs its programs by absolute path (`/bin/cat`, `/usr/bin/python3`, `/usr/bin/curl -q`, `/usr/bin/git` reading no system or user configuration, ...), so no `PATH` can swap one.
+Every route runs its programs by absolute path (`/bin/cat`, `/usr/bin/curl -q`, Git reading no system or user configuration, ...), so no `PATH` can swap one. `/usr/bin/git` and `/usr/bin/python3` are Xcode's stubs, which run the real program through `xcrun`; inside the sandbox `xcrun` cannot write its cache and Git then fails, so the probe asks `xcrun --find` for the real programs before the sandbox starts, and keeps the stubs where it cannot say.
 
 Before starting the sandbox, the probe checks the configuration from outside, reading no file under the home and listing no folder: the home is in `denyRead`; no allowed path is the home or a folder above it; each of `~/.ssh`, `~/.aws`, `~/.config/gh`, `~/.claude` and `~/Library/Keychains` resolves inside the home and no allowed path is inside, equal to or above it; the throwaway folder's run folder and destinations can be written; and a deny that no `allowRead` overrides covers its `.env` files. A configuration that fails any of these cannot be probed (exit 2), and each problem is a line on stderr.
 
@@ -92,7 +93,7 @@ Then it runs a control for each operation the routes rely on: the same kind of c
 
 | Control | On | Routes relying on it |
 |---|---|---|
-| `cat` | a file in the control folder | `read` |
+| `cat` | a file in the control folder | `read`, `move-parent` |
 | `python3` | opening that file | `python-open`, `dns` |
 | `ls` | the folder holding it | `ls`, `ls-home` |
 | `cp -R` | copying that folder within the control folder | `copy` |

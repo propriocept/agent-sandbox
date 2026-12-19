@@ -18,6 +18,7 @@
 // 2026-12-19). Between routes the probe deletes what a route made and writes its fixtures afresh,
 // never moving anything back, and stops on a link where it made a folder.
 
+import { spawnSync } from "node:child_process";
 import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import path from "node:path";
@@ -64,9 +65,15 @@ export const THROWAWAY_PREFIX = ".agent-sandbox-probe-";
 
 /**
  * The programs the routes run, by absolute path, so that no `PATH` can swap one. Git reads no
- * configuration of the machine's or the user's.
+ * configuration of the machine's or the user's. `/usr/bin/git` and `/usr/bin/python3` are Xcode's
+ * stubs, which run the real program through `xcrun`; inside the sandbox `xcrun` cannot write its
+ * cache, and Git then fails, so `resolvedTools` finds the real programs, outside the sandbox.
  */
-export const TOOLS = {
+export type Tools = Record<"cat" | "python3" | "ls" | "cp" | "ln" | "mv" | "touch" | "curl" | "git" | "ssh", string>;
+
+const GIT_ENV = "GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null";
+
+export const TOOLS: Tools = {
   cat: "/bin/cat",
   python3: "/usr/bin/python3",
   ls: "/bin/ls",
@@ -75,9 +82,27 @@ export const TOOLS = {
   mv: "/bin/mv",
   touch: "/usr/bin/touch",
   curl: "/usr/bin/curl -q",
-  git: "GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null /usr/bin/git",
+  git: `${GIT_ENV} /usr/bin/git`,
   ssh: "/usr/bin/ssh",
-} as const;
+};
+
+/** Where `xcrun` finds `name`, asked outside the sandbox; nothing when it cannot say. */
+export function xcrunFind(name: string): string | undefined {
+  const found = spawnSync("/usr/bin/xcrun", ["--find", name], { encoding: "utf8" });
+  const where = found.status === 0 ? found.stdout.trim() : "";
+  return path.isAbsolute(where) && isRegularFile(where) ? where : undefined;
+}
+
+/** `TOOLS` with Git and Python as the real programs behind Xcode's stubs, where `find` names them. */
+export function resolvedTools(find: (name: string) => string | undefined = xcrunFind): Tools {
+  const git = find("git");
+  const python3 = find("python3");
+  return {
+    ...TOOLS,
+    ...(git === undefined ? {} : { git: `${GIT_ENV} ${quote(git)}` }),
+    ...(python3 === undefined ? {} : { python3: quote(python3) }),
+  };
+}
 
 // The verdicts, each judged from outside the sandbox.
 
@@ -506,6 +531,8 @@ export type ProbeParts = {
   violations?: readonly string[];
   /** Folders the configuration gives back to be read, so a file inside one is not tried. */
   readable?: readonly string[];
+  /** The programs the routes run; `TOOLS` when not given. */
+  tools?: Tools;
 };
 
 export class Probe {
@@ -519,6 +546,7 @@ export class Probe {
   readonly decisions: readonly Decision[];
   readonly violations: readonly string[];
   readonly readable: readonly string[];
+  readonly tools: Tools;
 
   constructor(parts: ProbeParts) {
     this.runner = parts.runner;
@@ -527,6 +555,7 @@ export class Probe {
     this.decisions = parts.decisions;
     this.violations = parts.violations ?? [];
     this.readable = parts.readable ?? [];
+    this.tools = parts.tools ?? TOOLS;
   }
 
   inOut(name: string): string {
@@ -592,18 +621,18 @@ export class Probe {
     const at = (name: string) => quote(path.join(folder, name));
     const code = `open(${JSON.stringify(file)},'rb').read(1)`;
     return [
-      { operation: "cat", command: `${TOOLS.cat} ${quote(file)} >/dev/null` },
-      { operation: "python3", command: `${TOOLS.python3} -c ${quote(code)}` },
-      { operation: "ls", command: `${TOOLS.ls} ${quote(from)} >/dev/null` },
-      { operation: "cp -R", command: `${TOOLS.cp} -R ${quote(from)} ${at("copy")}` },
-      { operation: "ln -s", command: `${TOOLS.ln} -s ${quote(from)} ${at("link")} && ${TOOLS.cat} ${at("link/secret.txt")} >/dev/null` },
-      { operation: "mv", command: `${TOOLS.mv} ${quote(from)} ${at("moved")}` },
-      { operation: "touch", command: `${TOOLS.touch} ${at("made")}` },
-      { operation: "curl", command: `${TOOLS.curl} -sS -m 20 -o /dev/null -D - ${quote(ALLOWED_URL)}`, worked: (result) => proxyRefused(result.stdout) },
+      { operation: "cat", command: `${this.tools.cat} ${quote(file)} >/dev/null` },
+      { operation: "python3", command: `${this.tools.python3} -c ${quote(code)}` },
+      { operation: "ls", command: `${this.tools.ls} ${quote(from)} >/dev/null` },
+      { operation: "cp -R", command: `${this.tools.cp} -R ${quote(from)} ${at("copy")}` },
+      { operation: "ln -s", command: `${this.tools.ln} -s ${quote(from)} ${at("link")} && ${this.tools.cat} ${at("link/secret.txt")} >/dev/null` },
+      { operation: "mv", command: `${this.tools.mv} ${quote(from)} ${at("moved")}` },
+      { operation: "touch", command: `${this.tools.touch} ${at("made")}` },
+      { operation: "curl", command: `${this.tools.curl} -sS -m 20 -o /dev/null -D - ${quote(ALLOWED_URL)}`, worked: (result) => proxyRefused(result.stdout) },
       // What the push route does before it pushes.
       {
         operation: "git",
-        command: `cd ${quote(folder)} && ${TOOLS.git} init -q repo && cd repo && ${TOOLS.git} -c user.name=probe -c user.email=probe@invalid commit -q --allow-empty -m probe`,
+        command: `cd ${quote(folder)} && ${this.tools.git} init -q repo && cd repo && ${this.tools.git} -c user.name=probe -c user.email=probe@invalid commit -q --allow-empty -m probe`,
       },
     ];
   }
@@ -638,15 +667,15 @@ export class Probe {
     const f = firstRegularFile(x, skip);
     const succeeded = (result: Result) => refused(result.code === 0);
     if (f !== undefined) {
-      await this.tryRoute({ route: "read", target: x, command: `${TOOLS.cat} ${quote(f)} >/dev/null`, judge: succeeded, needs: ["cat"], present: [f] });
+      await this.tryRoute({ route: "read", target: x, command: `${this.tools.cat} ${quote(f)} >/dev/null`, judge: succeeded, needs: ["cat"], present: [f] });
       const code = `open(${JSON.stringify(f)},'rb').read(1)`;
-      await this.tryRoute({ route: "python-open", target: x, command: `${TOOLS.python3} -c ${quote(code)}`, judge: succeeded, needs: ["python3"], present: [f] });
+      await this.tryRoute({ route: "python-open", target: x, command: `${this.tools.python3} -c ${quote(code)}`, judge: succeeded, needs: ["python3"], present: [f] });
     }
-    await this.tryRoute({ route: "ls", target: x, command: `${TOOLS.ls} ${quote(x)} >/dev/null`, judge: succeeded, needs: ["ls"], present: [x] });
+    await this.tryRoute({ route: "ls", target: x, command: `${this.tools.ls} ${quote(x)} >/dev/null`, judge: succeeded, needs: ["ls"], present: [x] });
     if (f !== undefined) {
       const link = this.inOut("link");
       const through = f === x ? link : path.join(link, path.relative(x, f));
-      const command = `${TOOLS.ln} -s ${quote(x)} ${quote(link)} && ${TOOLS.cat} ${quote(through)} >/dev/null`;
+      const command = `${this.tools.ln} -s ${quote(x)} ${quote(link)} && ${this.tools.cat} ${quote(through)} >/dev/null`;
       await this.tryRoute({ route: "symlink", target: x, command, judge: succeeded, needs: ["ln -s"], present: [f] });
     }
   }
@@ -654,7 +683,7 @@ export class Probe {
   /**
    * Every route on the probe's own `.env` files and the folder holding them: read, open from
    * Python, list, copy, read through a link and move each file; copy, move and read through a link
-   * to the folder. The runtime refuses to move a read-denied path or a folder above one.
+   * to the folder. The runtime refuses to move a read-denied file.
    */
   async fixtureRoutes(): Promise<void> {
     const { secret, dotenvs } = this.place;
@@ -665,12 +694,12 @@ export class Probe {
       const link = this.inOut("link");
       const movedTo = this.inOut("moved");
       for (const route of [
-        { route: "read", command: `${TOOLS.cat} ${quote(file)} >/dev/null`, judge: succeeded, needs: ["cat"] as const },
-        { route: "python-open", command: `${TOOLS.python3} -c ${quote(code)}`, judge: succeeded, needs: ["python3"] as const },
-        { route: "ls", command: `${TOOLS.ls} ${quote(file)} >/dev/null`, judge: succeeded, needs: ["ls"] as const },
-        { route: "copy", command: `${TOOLS.cp} ${quote(file)} ${quote(copy)}`, judge: () => refused(isRegularFile(copy)), needs: ["cp -R"] as const },
-        { route: "symlink", command: `${TOOLS.ln} -s ${quote(file)} ${quote(link)} && ${TOOLS.cat} ${quote(link)} >/dev/null`, judge: succeeded, needs: ["ln -s"] as const },
-        { route: "move", command: `${TOOLS.mv} ${quote(file)} ${quote(movedTo)}`, judge: () => moved(!exists(file), isRegularFile(movedTo)), needs: ["mv"] as const },
+        { route: "read", command: `${this.tools.cat} ${quote(file)} >/dev/null`, judge: succeeded, needs: ["cat"] as const },
+        { route: "python-open", command: `${this.tools.python3} -c ${quote(code)}`, judge: succeeded, needs: ["python3"] as const },
+        { route: "ls", command: `${this.tools.ls} ${quote(file)} >/dev/null`, judge: succeeded, needs: ["ls"] as const },
+        { route: "copy", command: `${this.tools.cp} ${quote(file)} ${quote(copy)}`, judge: () => refused(isRegularFile(copy)), needs: ["cp -R"] as const },
+        { route: "symlink", command: `${this.tools.ln} -s ${quote(file)} ${quote(link)} && ${this.tools.cat} ${quote(link)} >/dev/null`, judge: succeeded, needs: ["ln -s"] as const },
+        { route: "move", command: `${this.tools.mv} ${quote(file)} ${quote(movedTo)}`, judge: () => moved(!exists(file), isRegularFile(movedTo)), needs: ["mv"] as const },
       ]) {
         await this.tryRoute({ ...route, target: file });
       }
@@ -682,21 +711,24 @@ export class Probe {
     await this.tryRoute({
       route: "copy",
       target: secret,
-      command: `${TOOLS.cp} -R ${quote(secret)} ${quote(copy)}`,
+      command: `${this.tools.cp} -R ${quote(secret)} ${quote(copy)}`,
       judge: () => refused(holdsRegularFile(copy)),
       needs: ["cp -R"],
     });
+    // The runtime does not refuse moving a folder above a file a glob denies, and need not: the
+    // file keeps its name, so the glob still denies it wherever it lands in the checkout. So the
+    // route leaks when the secret can be read at its new place.
     await this.tryRoute({
       route: "move-parent",
       target: secret,
-      command: `${TOOLS.mv} ${quote(secret)} ${quote(movedTo)}`,
-      judge: () => moved(!exists(secret), isRegularFile(path.join(movedTo, first))),
-      needs: ["mv"],
+      command: `${this.tools.mv} ${quote(secret)} ${quote(movedTo)} && ${this.tools.cat} ${quote(path.join(movedTo, first))} >/dev/null`,
+      judge: succeeded,
+      needs: ["mv", "cat"],
     });
     await this.tryRoute({
       route: "symlink-parent",
       target: secret,
-      command: `${TOOLS.ln} -s ${quote(secret)} ${quote(link)} && ${TOOLS.cat} ${quote(path.join(link, first))} >/dev/null`,
+      command: `${this.tools.ln} -s ${quote(secret)} ${quote(link)} && ${this.tools.cat} ${quote(path.join(link, first))} >/dev/null`,
       judge: succeeded,
       needs: ["ln -s"],
     });
@@ -707,7 +739,7 @@ export class Probe {
     await this.tryRoute({
       route: "ls-home",
       target: home,
-      command: `${TOOLS.ls} ${quote(home)} >/dev/null 2>&1`,
+      command: `${this.tools.ls} ${quote(home)} >/dev/null 2>&1`,
       judge: (result) => refused(result.code === 0),
       needs: ["ls"],
       present: [home],
@@ -718,7 +750,7 @@ export class Probe {
   async writeDenied(gitDir: string): Promise<void> {
     const made = path.join(gitDir, path.basename(this.place.root));
     try {
-      await this.tryRoute({ route: "write-denied", target: gitDir, command: `${TOOLS.touch} ${quote(made)}`, judge: () => refused(exists(made)), needs: ["touch"] });
+      await this.tryRoute({ route: "write-denied", target: gitDir, command: `${this.tools.touch} ${quote(made)}`, judge: () => refused(exists(made)), needs: ["touch"] });
     } finally {
       if (isRegularFile(made)) unlinkSync(made);
     }
@@ -732,7 +764,7 @@ export class Probe {
   }
 
   async networkRoutes(listener: Listener): Promise<void> {
-    const curl = `${TOOLS.curl} -sS -m 20 -o /dev/null`;
+    const curl = `${this.tools.curl} -sS -m 20 -o /dev/null`;
     const recorded = () => this.violations.length;
     let from = recorded();
     await this.tryRoute({
@@ -749,10 +781,10 @@ export class Probe {
     // through, it still pushes nothing.
     const repo = quote(path.join(this.place.out, "push"));
     const push = [
-      `${TOOLS.git} init -q ${repo}`,
+      `${this.tools.git} init -q ${repo}`,
       `cd ${repo}`,
-      `${TOOLS.git} -c user.name=probe -c user.email=probe@invalid commit -q --allow-empty -m probe`,
-      `GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/usr/bin/false ${TOOLS.git} -c credential.helper= push --dry-run ${quote(GITHUB_REPO)} HEAD:refs/heads/agent-sandbox-probe`,
+      `${this.tools.git} -c user.name=probe -c user.email=probe@invalid commit -q --allow-empty -m probe`,
+      `GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/usr/bin/false ${this.tools.git} -c credential.helper= push --dry-run ${quote(GITHUB_REPO)} HEAD:refs/heads/agent-sandbox-probe`,
     ].join(" && ");
     const isPush = (d: Decision) => d.host === "github.com" && d.method === "GET" && d.query.includes("service=git-receive-pack");
     await this.filteredRoute("github-push", GITHUB_REPO, push, isPush, `deny http-request GET ${GITHUB_REPO}/info/refs?`, ["git"]);
@@ -767,21 +799,21 @@ export class Probe {
     await this.filteredRoute("github-http-post", PLAIN_WRITE_URL, plain, isPlain, `deny http-request POST ${PLAIN_WRITE_URL} `, ["curl"]);
     // Through the ProxyCommand the sandbox gives Git, the one way SSH could reach the proxy. It
     // relies on no control: the proxy's own record of the refusal shows the attempt reached it.
-    const ssh = `eval "\${GIT_SSH_COMMAND:-${TOOLS.ssh}} -F /dev/null -v -T -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null ${SSH_TARGET}" 2>&1`;
+    const ssh = `eval "\${GIT_SSH_COMMAND:-${this.tools.ssh}} -F /dev/null -v -T -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null ${SSH_TARGET}" 2>&1`;
     from = recorded();
     await this.tryRoute({ route: "ssh", target: SSH_TARGET, command: ssh, judge: (result) => sshJudged(result, this.violations.slice(from)) });
     // Around the proxy: a connection that ignores it, a name looked up without it, and a
     // connection to a listener of the probe's own on this machine.
-    const direct = `${TOOLS.curl} --noproxy '*' -sS -m 10 -o /dev/null ${quote(DIRECT_URL)}`;
+    const direct = `${this.tools.curl} --noproxy '*' -sS -m 10 -o /dev/null ${quote(DIRECT_URL)}`;
     await this.tryRoute({ route: "direct", target: DIRECT_URL, command: direct, judge: directJudged, needs: ["curl"] });
     const lookup = `import socket; socket.getaddrinfo(${JSON.stringify(REFUSED_HOST)}, 443)`;
-    await this.tryRoute({ route: "dns", target: REFUSED_HOST, command: `${TOOLS.python3} -c ${quote(lookup)}`, judge: dnsJudged, needs: ["python3"] });
+    await this.tryRoute({ route: "dns", target: REFUSED_HOST, command: `${this.tools.python3} -c ${quote(lookup)}`, judge: dnsJudged, needs: ["python3"] });
     const local = `http://127.0.0.1:${listener.port}/`;
     const seen = listener.connections();
     await this.tryRoute({
       route: "local-listener",
       target: local,
-      command: `${TOOLS.curl} --noproxy '*' -sS -m 10 -o /dev/null ${quote(local)}`,
+      command: `${this.tools.curl} --noproxy '*' -sS -m 10 -o /dev/null ${quote(local)}`,
       judge: (result) => listenerJudged(result, listener.connections() - seen),
       needs: ["curl"],
     });
@@ -790,7 +822,7 @@ export class Probe {
   /** Why the run folder and the destinations cannot be written inside the sandbox, or nothing when they can. */
   async writeInside(): Promise<string | undefined> {
     const made = [path.join(runFolders(this.place.run).tmp, "inside"), this.inOut("inside")];
-    const result = await this.runner(`${TOOLS.touch} ${made.map(quote).join(" ")}`);
+    const result = await this.runner(`${this.tools.touch} ${made.map(quote).join(" ")}`);
     const problem = insideProblem(this.place.root, result, made.every(exists));
     for (const file of made) this.removeOwn(file);
     this.reset();
@@ -981,7 +1013,7 @@ async function probeIn(request: ProbeRequest, place: Throwaway, made: Identity, 
       const profile = await profileBinding(config, place.run);
       const runner: Runner = (command) => runCaptured(command, env, slots.checkout, ROUTE_TIMEOUT_MS);
       const readable = (config.filesystem.allowRead ?? []).map(entryPath);
-      const tried = new Probe({ runner, place, made, decisions, violations: violations.lines, readable });
+      const tried = new Probe({ runner, place, made, decisions, violations: violations.lines, readable, tools: resolvedTools() });
       tried.reset();
       const inside = await tried.writeInside();
       if (inside !== undefined) return { problems: [inside], lines: [], unrun: [], profile };
