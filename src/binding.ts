@@ -3,8 +3,9 @@
 // The library writes the configuration's paths into the profile text, which it builds in memory
 // for each command, so the hash is taken from the text itself: what `wrapWithSandbox()` would run.
 // What differs between two starts of the same profile is normalised away: the log tag (random
-// per process, and carrying the command), the proxy ports, and the run folder, which the probe
-// makes for itself. The launcher's working folder, from which the library derives some denies,
+// per process, and carrying the command), the proxy ports, the random part of the folder the
+// runtime writes its TLS-terminating CA to for each start (`srt-ca-XXXXXX`, a read allow of two
+// files), and the run folder, which the probe makes for itself. The launcher's working folder, from which the library derives some denies,
 // is the checkout for both `run` and `probe` (`start` in `sandbox.ts`), so it is not normalised.
 
 import { createHash } from "node:crypto";
@@ -35,7 +36,10 @@ function spellings(runDir: string): string[] {
 
 /** The profile text with what differs between two starts of the same profile replaced by a name. */
 export function normalised(profile: string, runDir: string): string {
-  let text = profile.replace(/CMD64_[^"\s]*?_END__[A-Za-z0-9]+_SBX/g, "<log-tag>").replace(/localhost:\d+/g, "localhost:<port>");
+  let text = profile
+    .replace(/CMD64_[^"\s]*?_END__[A-Za-z0-9]+_SBX/g, "<log-tag>")
+    .replace(/localhost:\d+/g, "localhost:<port>")
+    .replace(/\/srt-ca-[A-Za-z0-9]{6}\//g, "/srt-ca-<random>/");
   for (const spelling of spellings(runDir)) text = text.replaceAll(spelling, "<run-dir>");
   return text;
 }
