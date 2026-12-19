@@ -53,9 +53,11 @@ export function builder(slots: Slots): Built {
         slots.home,
         ...slots.otherWorktrees,
         path.join(gitDir, "worktrees"),
-        // In each folder the command may write: a folder of the checkout holding a .env can be
-        // moved into the run folder, and the file, keeping its name, must stay denied there.
-        ...[checkout, runDir].flatMap((folder) => [path.join(folder, "**", ".env"), path.join(folder, "**", ".env.*")]),
+        // Anywhere, not only in the checkout: a folder of the checkout holding a .env can be moved
+        // to any folder the command may write, and the file, keeping its name, must stay denied
+        // there. A glob based at / also leaves the profile the same wherever the run folder is.
+        "/**/.env",
+        "/**/.env.*",
       ],
       allowRead: [checkout, runDir, ...slots.toolDirs],
       allowWrite: [checkout, runDir],
