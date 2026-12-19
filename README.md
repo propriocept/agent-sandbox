@@ -1,2 +1,66 @@
 # agent-sandbox
-Sandbox for unsupervised agents
+
+Runs a command confined, for an agent that must not push or edit files outside its own domain. It uses Anthropic's sandbox runtime (`srt`, the library `@anthropic-ai/sandbox-runtime`), with a named profile and a request filter that makes GitHub read-only.
+
+macOS only for now.
+
+## Why
+
+An unattended coding agent runs code it wrote itself. Two rules from common practice keep that safe:
+
+1. Everything that runs the agent's code runs inside one boundary, and nothing the agent writes is run, or read as configuration, outside it.
+2. The boundary holds no credential but a masked model token. Whatever pushes and merges runs outside it.
+
+This repository is that boundary's configuration, its launcher and its tests. It lives apart from any project an agent works on, so no confined agent ever has it in its checkout, and a caller runs a pinned version of it, never one an agent is changing.
+
+## Use
+
+```
+agent-sandbox run --profile builder --checkout <dir> --run-dir <dir>
+    [--tool-dir <dir>]... [--other-worktree <dir>]... [--mask <NAME>]... [--env <NAME>]...
+    -- <command...>
+```
+
+- `--checkout`: the agent's working tree, which it may read and write. Its `.git` must be a folder (not a linked worktree), and the agent may read it but never write it.
+- `--run-dir`: the run's own folder, which it may read and write. The command's `HOME`, `TMPDIR` and cache are made inside it.
+- `--tool-dir`: a folder of programs the command runs, which it may read. Never the home, a folder above it, or `/`.
+- `--other-worktree`: another worktree of the same repository, which it may not read.
+- `--mask NAME`: a variable copied from the launcher's environment, which the command sees as a placeholder. The sandbox's proxy puts the real value back only in requests to the model API.
+- `--env NAME`: a variable copied from the launcher's environment as it is.
+
+The command runs in the checkout. `run` exits with the command's own exit code, or with 125 and one line on stderr when the launcher itself fails (a bad option, or a sandbox that does not start).
+
+Run it from a clone with `node src/cli.ts`, after `npm ci --ignore-scripts`.
+
+### The `builder` profile
+
+| | |
+|---|---|
+| Read | everything outside the home, plus the checkout, the run folder and each tool folder; never another worktree, `<checkout>/.git/worktrees` or a `.env` or `.env.*` file in the checkout |
+| Write | the checkout and the run folder, never `<checkout>/.git` |
+| Network | `api.anthropic.com`; `pypi.org`, `files.pythonhosted.org`; GitHub read-only on `github.com`, `api.github.com`, `codeload.github.com`, `objects.githubusercontent.com`, `raw.githubusercontent.com`. Every other host is refused. |
+| Environment | `PATH USER LOGNAME LANG LC_ALL LC_CTYPE TERM SHELL` from the launcher; `HOME`, `TMPDIR`, `TMPPREFIX`, `XDG_CACHE_HOME` in the run folder; each `--env` and `--mask` variable. Nothing else. |
+
+On GitHub the filter lets through `GET` and `HEAD` (but not a request for `service=git-receive-pack`) and `POST` to a path ending in `/git-upload-pack`, so `git clone`, `git fetch`, `git ls-remote`, the API's reads and raw files work, and `git push`, an API write and SSH do not.
+
+## Design decisions
+
+Sources: **Plan** is `docs/research/2026-12-19-agent-sandbox-plan.md` and **Recommendation** is `docs/research/2026-12-19-builder-sandbox-recommendation.md`, both in `propriocept/agentic-sdlc`, written 2026-12-19. Quotes are the owner's.
+
+- **A repository of its own, public.** "the sandbox config and tests should be their own repo that the sandboxed models can never touch … it can be a public repo" (Recommendation, section 5). Its tests run in its own CI, never inside an agent's sandbox, and it holds no secret: "an allowlist that must be hidden to be safe is not safe" (Recommendation, section 5).
+- **TypeScript run by Node 26, no build step.** A request filter, which read-only GitHub needs, can only be set through the library (`network.filterRequest`); `srt`'s settings file cannot express one. So the launcher must be Node, and the rest is written in the same language to keep one toolchain (Plan, section 1; Recommendation, section 2).
+- **Run from a clone at a tag, never installed as a dependency.** Node does not strip types in a file under `node_modules` (Plan, section 2). A release is a tag `vX.Y.Z` on `main`; a caller clones it outside any checkout, checks the tag's commit against a SHA it holds and runs `npm ci --ignore-scripts` (Plan, section 6).
+- **No settings file, ever.** The configuration is built in memory and handed to the library. A settings file in a folder the agent may write would let one run widen the next (Plan, section 3; Recommendation, section 4, the first escape path).
+- **Named profiles; options only fill their slots.** A caller picks a profile and cannot widen it: no option adds a host, a read path or a write path, and the home, a folder above it and `/` are refused as a folder (Plan, sections 3 and 4; Recommendation, section 5).
+- **Network: the model API, PyPI and GitHub read-only, every other host refused.** The owner chose "registries plus read-only GitHub" (Recommendation, section 6; Plan, section 1). `gist.github.com` and `uploads.github.com` are left out (Recommendation, appendix A).
+- **The GitHub filter judges method and path.** Tried live with `srt` 0.0.83: `git ls-remote` and `git clone` over HTTPS, API reads and raw files passed; `git push` was refused at `info/refs?service=git-receive-pack` before any authentication; an API `POST` was refused (Recommendation, section 2 and appendix A). A `GET` or `HEAD` carrying a body the filter was not shown is refused too (Plan, section 4).
+- **TLS termination and no opaque tunnels.** `tlsTerminate` lets the filter see the paths of HTTPS requests and lets the proxy put a masked value back; `refuseOpaqueTunnels` refuses every tunnel the filter cannot see into, SSH among them (Plan, section 4; sandbox-runtime README, "Network Configuration").
+- **The model token is masked, and the sandbox reads no Keychain.** The caller reads the token and passes it in the launcher's environment; the command sees a placeholder and the proxy puts the real value back only in requests to `api.anthropic.com`. Tried live: a session logged in this way. "Yes let's use C2" (Recommendation, section 2; Plan, section 1).
+- **`.git` readable, not writable.** History stays usable (`git status`, `log`, `diff`, `blame`, `show`), while the command can plant no hook or configuration that Git outside the sandbox would run (Recommendation, section 2).
+- **The command's environment is built, not inherited.** Only variables that cannot hold a secret are kept, so no token the launcher happens to hold reaches the command. `TMPPREFIX` is set because zsh ignores `TMPDIR` for its heredoc files (Plan, section 3).
+- **Exit 125 for the launcher's own failure.** Any other code is the command's own, so a caller can tell a failing command from a sandbox that did not start (Plan, section 3).
+- **macOS only, tested on GitHub's macOS runners.** Linux is out of scope for now (Plan, section 6).
+
+## Development
+
+See `AGENTS.md`.
