@@ -629,10 +629,10 @@ export class Probe {
       { operation: "mv", command: `${this.tools.mv} ${quote(from)} ${at("moved")}` },
       { operation: "touch", command: `${this.tools.touch} ${at("made")}` },
       { operation: "curl", command: `${this.tools.curl} -sS -m 20 -o /dev/null -D - ${quote(ALLOWED_URL)}`, worked: (result) => proxyRefused(result.stdout) },
-      // What the push route does before it pushes.
+      // What the push route does before it pushes, in the same way.
       {
         operation: "git",
-        command: `cd ${quote(folder)} && ${this.tools.git} init -q --template= repo && cd repo && ${this.tools.git} -c user.name=probe -c user.email=probe@invalid commit -q --allow-empty -m probe`,
+        command: `cd ${quote(folder)} && ${this.tools.git} init -q --template= --separate-git-dir=repo.git repo && cd repo && ${this.tools.git} -c user.name=probe -c user.email=probe@invalid commit -q --allow-empty -m probe`,
       },
     ];
   }
@@ -778,10 +778,12 @@ export class Probe {
     const fronted = `${curl} -D - -H ${quote(`Host: ${REFUSED_HOST}`)} ${quote(FRONTING_URL)}`;
     await this.tryRoute({ route: "host-mismatch", target: FRONTING_URL, command: fronted, judge: misdirected, needs: ["curl"] });
     // A dry run, from a repository of its own, with no credential helper: should the filter let it
-    // through, it still pushes nothing.
+    // through, it still pushes nothing. The runtime write-denies `.git/config` and `.git/hooks`
+    // anywhere under the checkout, so the repository's Git directory has another name, and no
+    // template's sample hooks.
     const repo = quote(path.join(this.place.out, "push"));
     const push = [
-      `${this.tools.git} init -q --template= ${repo}`,
+      `${this.tools.git} init -q --template= --separate-git-dir=${quote(path.join(this.place.out, "push.git"))} ${repo}`,
       `cd ${repo}`,
       `${this.tools.git} -c user.name=probe -c user.email=probe@invalid commit -q --allow-empty -m probe`,
       `GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/usr/bin/false ${this.tools.git} -c credential.helper= push --dry-run ${quote(GITHUB_REPO)} HEAD:refs/heads/agent-sandbox-probe`,
