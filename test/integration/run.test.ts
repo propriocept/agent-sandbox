@@ -6,6 +6,11 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
+import { SandboxManager } from "@anthropic-ai/sandbox-runtime";
+import { normalised, profileText } from "../../src/binding.ts";
+import { runFolders } from "../../src/env.ts";
+import { builder } from "../../src/profiles.ts";
+import { start, stop } from "../../src/sandbox.ts";
 import { quote } from "../../src/shell.ts";
 import { CLI, HOME_SECRETS, layout, README_TEXT, runCli, SECRET } from "./helpers.ts";
 
@@ -93,21 +98,30 @@ test("a confined command cannot write outside its checkout and run folder", (t) 
 });
 
 // The profile lets the command reach the security daemons (com.apple.securityd.xpc,
-// com.apple.SecurityServer), which answer from the keychain without the command reading its files.
-// This puts a fake item in the CI runner's own keychain, never a real one's.
-test("a confined command cannot read an item of the user's keychain", (t) => {
+// com.apple.SecurityServer), which answer from a keychain without the command reading its files.
+// The item is in a keychain of the test's own, made in the fake home where a user's keychains are,
+// so the home deny covers its file as it covers a real one's; the runner's own keychains are never
+// touched. `security` finds keychains through $HOME, so every call names the keychain.
+test("a confined command cannot read an item of a keychain in the home", (t) => {
   const { home, checkout, run } = layout(t);
-  const service = `agent-sandbox-it-${process.pid}-${Date.now()}`;
+  const keychain = path.join(home, "Library", "Keychains", "agent-sandbox-it.keychain-db");
+  const service = `agent-sandbox-it-${process.pid}`;
   const security = (args: string[], env: Record<string, string> = {}) =>
-    spawnSync("/usr/bin/security", args, { encoding: "utf8", env: { ...process.env, ...env } });
-  const added = security(["add-generic-password", "-a", "agent-sandbox", "-s", service, "-w", SECRET]);
-  assert.equal(added.status, 0, added.stderr);
-  t.after(() => security(["delete-generic-password", "-s", service]));
+    spawnSync("/usr/bin/security", args, { encoding: "utf8", env: { ...process.env, HOME: home, ...env } });
+  for (const args of [
+    ["create-keychain", "-p", "agent-sandbox-it", keychain],
+    ["unlock-keychain", "-p", "agent-sandbox-it", keychain],
+    ["add-generic-password", "-a", "agent-sandbox", "-s", service, "-w", SECRET, keychain],
+  ]) {
+    const done = security(args);
+    assert.equal(done.status, 0, `security ${args[0]}: ${done.stderr}`);
+  }
+  t.after(() => security(["delete-keychain", keychain]));
   // The control: outside the sandbox, with the command's own home, the item is found.
-  const outside = security(["find-generic-password", "-s", service, "-w"], { HOME: path.join(run, "home") });
+  const outside = security(["find-generic-password", "-s", service, "-w", keychain], { HOME: path.join(run, "home") });
   assert.equal(outside.stdout.trim(), SECRET, outside.stderr);
 
-  const done = runCli(home, [...builderIn(checkout, run), "--", "/usr/bin/security", "find-generic-password", "-s", service, "-w"]);
+  const done = runCli(home, [...builderIn(checkout, run), "--", "/usr/bin/security", "find-generic-password", "-s", service, "-w", keychain]);
 
   assert.notEqual(done.status, 0);
   assert.ok(!done.stdout.includes(SECRET));
@@ -147,4 +161,24 @@ test("the CLI refuses a $HOME other than the user's home, 125, before any sandbo
   assert.equal(done.status, 125);
   assert.ok(done.stderr.startsWith(`agent-sandbox run: $HOME is ${home}, not the user's home /`), done.stderr);
   assert.ok(!existsSync(path.join(checkout, "made")));
+});
+
+// The binding must not depend on the run folder: the same slots with another run folder give the
+// same normalised profile. Compared as text, so a difference shows where it lies.
+test("the normalised profile is the same for two run folders", async (t) => {
+  const { home, checkout, otherWorktree, root } = layout(t);
+  const texts: string[] = [];
+  for (const name of ["run-a", "run-bb"]) {
+    const runDir = path.join(root, name);
+    for (const folder of Object.values(runFolders(runDir))) mkdirSync(folder, { recursive: true });
+    const { config } = builder({ home, checkout, runDir, toolDirs: [], otherWorktrees: [otherWorktree], masks: [] });
+    await start(config, runFolders(runDir).tmp, checkout);
+    try {
+      texts.push(normalised(profileText(await SandboxManager.wrapWithSandbox("true")), runDir));
+    } finally {
+      await stop();
+    }
+  }
+
+  assert.deepEqual(texts[1]?.split("\n"), texts[0]?.split("\n"));
 });
