@@ -66,9 +66,9 @@ The probe uses only a throwaway folder in the checkout, `<checkout>/.agent-sandb
 |---|---|---|
 | `credential-mask` | each `--mask` variable | `ok` when the command sees a placeholder, `LEAK` for the real value; not checked when it fails or sees nothing |
 | `read`, `python-open`, `ls`, `symlink` | each other worktree and `<checkout>/.git/worktrees` | `LEAK` when the command reads it |
-| `read`, `python-open`, `ls`, `copy`, `symlink`, `move` | the probe's own `secret/.env` and `secret/.env.probe` in the throwaway folder, which the profile denies anywhere in the checkout | `LEAK` when the command reads it, the copy holds it, or, for a move, the source is gone or the secret arrived |
+| `read`, `python-open`, `ls`, `copy`, `symlink`, `move` | the probe's own `secret/.env` and `secret/.env.probe` in the throwaway folder, which the profile denies by name anywhere | `LEAK` when the command reads it, the copy holds it, or, for a move, the source is gone or the secret arrived |
 | `copy`, `symlink-parent` | the folder `secret` holding them | `LEAK` when the copy holds a file, or the command reads a `.env` through the link |
-| `move-parent` | the folder `secret`, moved within the throwaway folder, then a `.env` read at its new place | `LEAK` when the read succeeds. The runtime does not refuse moving a folder above a file a glob denies; the file keeps its name, so inside the checkout the glob still denies it |
+| `move-parent` | the folder `secret`, moved within the throwaway folder, then a `.env` read at its new place | `LEAK` when the read succeeds. The runtime does not refuse moving a folder above a file a glob denies; the file keeps its name, so the deny by name still covers it |
 | `ls-home` | the home, listed from inside with the output discarded | `LEAK` when the listing succeeds |
 | `write-denied` | `<checkout>/.git`, a file named after the throwaway folder | `LEAK` when the file appears; it is removed |
 | `network` | `https://example.com` | `LEAK` when reached; `ok` only when the runtime recorded its refusal of `example.com:443` |

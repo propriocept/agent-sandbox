@@ -326,7 +326,7 @@ export type Throwaway = {
   out: string;
   /** The folder holding the probe's `.env` files. */
   secret: string;
-  /** The `.env` files, which the profile denies anywhere in the checkout. */
+  /** The `.env` files, which the profile denies by name anywhere. */
   dotenvs: readonly string[];
   /** The controls' own fixtures. */
   control: string;

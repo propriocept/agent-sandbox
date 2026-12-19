@@ -220,6 +220,8 @@ test("a glob's ** crosses folders, dot folders too, and * stays within one name"
   assert.ok(globMatches("/a/b/**/.env", "/a/b/.env"));
   assert.ok(globMatches("/a/b/**/.env.*", "/a/b/c/.env.probe"));
   assert.ok(!globMatches("/a/b/**/.env.*", "/a/b/c/.env"));
+  assert.ok(globMatches("/**/.env", "/a/.x-1/secret/.env"));
+  assert.ok(globMatches("/**/.env.*", "/a/.env.probe"));
   assert.ok(!globMatches("/a/*/.env", "/a/b/c/.env"));
   assert.ok(!globMatches("/a.b/x", "/aXb/x"));
   assert.ok(covers("/a/b", "/a/b/c"));

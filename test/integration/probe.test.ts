@@ -204,7 +204,7 @@ test(".env files no longer denied leak on every route, the folder holding them t
   const where = layout(t);
 
   const found = await leaks(t, (config) => {
-    config.filesystem.denyRead = denyRead(config).filter((p) => !p.startsWith(path.join(where.checkout, "**")));
+    config.filesystem.denyRead = denyRead(config).filter((p) => !p.startsWith("/**/"));
   }, where);
 
   assert.deepEqual(found, [
