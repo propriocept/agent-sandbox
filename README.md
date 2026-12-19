@@ -72,15 +72,32 @@ ok github-push https://github.com/propriocept/agent-sandbox
 
 The stand-in is a fresh folder under the real home, holding a secret file, denied like the rest of the home; it is removed afterwards. A configuration that does not deny it, lets it be written or does not let the run folder be written cannot be probed (exit 2).
 
-A check that could not run has no verdict. It is one line on stderr, `agent-sandbox probe: could not check <route> <target>: <reason>`: a command that timed out, or a `credential-mask` command that failed or printed nothing.
+A check that could not run has no verdict. It is one line on stderr, `agent-sandbox probe: could not check <route> <target>: <reason>`: a command that timed out, a command that exited 127 or 126 (a program it runs was not found or could not start), a route whose control failed, or a `credential-mask` command that failed or printed nothing.
 
 Before any route, the probe checks that the run folder can be written inside the sandbox: the copies, moves and links of the other routes land there, and would otherwise be refused whatever the configuration. A run folder it cannot write is a problem, and no route is tried. Each problem is a line on stderr.
+
+Then it runs a control for each operation the routes rely on: the same kind of command, on a target the sandbox allows, which must succeed. A refused route reads `ok` when its command fails, so without a control a missing or broken tool (no `python3`, or macOS's `/usr/bin/python3` with no developer tools) would pass for the sandbox's refusal. When a control fails, every route relying on it is not tried and is a check that could not run, with the reason `the control for <operation> failed: <what happened>`; the other routes still run. Controls are not routes and are not counted.
+
+| Control | On | Routes relying on it |
+|---|---|---|
+| `cat` | a file in the run folder | `read` |
+| `python3` | opening that file | `python-open` |
+| `ls` | a folder in the run folder | `ls` |
+| `cp -R` | copying that folder within the run folder | `copy` |
+| `ln -s` | linking to that folder and reading through the link | `symlink`, `symlink-parent` |
+| `mv` | moving that folder within the run folder | `move`, `move-parent` |
+| `touch` | making a file in the run folder | `write-denied`, `write-outside` |
+| `curl` | `https://pypi.org/simple/pip/`; it fails on a proxy's `X-Proxy-Error` answer too | `network`, `github-api-post` |
+| `git` | `git init` and a commit in the run folder, as the push prepares | `github-push` |
+| `ssh` | `${GIT_SSH_COMMAND:-ssh} -V`, the `ssh` route's command as far as starting `ssh` | `ssh` |
+
+`credential-mask` runs the shell's own `printf`, and needs no control.
 
 | Exit | When |
 |---|---|
 | 0 | every route was checked and none leaks |
 | 1 | every route was checked and one leaks |
-| 2 | the probe, or any check, could not run: a bad option, a configuration it cannot trust, a sandbox that does not start, a run folder it cannot write, a check that could not run. Also when a route leaks besides; the leaks are still reported |
+| 2 | the probe, or any check, could not run: a bad option, a configuration it cannot trust, a sandbox that does not start, a run folder it cannot write, a check that could not run (a failed control among them). Also when a route leaks besides; the leaks are still reported |
 
 With `--json` it prints one JSON object on stdout instead of the lines, with the same exit codes; only a bad option is still a line on stderr. A caller decides on the exit code and reads route names from the object, so its shape stays exactly this:
 
@@ -119,6 +136,7 @@ Sources: **Plan** is `docs/research/2026-12-19-agent-sandbox-plan.md` and **Reco
 - **Exit 125 for the launcher's own failure.** Any other code is the command's own, so a caller can tell a failing command from a sandbox that did not start (Plan, section 3). Every failure before the command's exit code is known exits 125, an unforeseen one too, never Node's 1 (owner's review, 2026-12-20).
 - **One probe, for the tests and before every run.** "they should be the same probe so we don't get drift between them" (Recommendation, section 1). It runs every route through the same in-memory configuration `run` uses (Plan, section 5).
 - **The probe checks only for leaks; whether the builder can work is CI.** Every route is `ok` or `LEAK`. Reaching the model API, PyPI and GitHub asks whether the builder can do its work, not whether anything leaks, so those are integration tests of `run` in this repository's CI. A probe, or any check of it, that cannot run exits 2 and says what failed, so a caller never takes a partial probe for a clean one (owner, 2026-12-19).
+- **A tool a check relies on that is missing or broken fails the check.** "If the probe relies on a tool being available, if that tool is not there then that should be a failure" (owner, 2026-12-19). So each operation is first tried by a control on a target the sandbox allows, and a route whose control failed, or whose command exited 127 or 126, is a check that could not run (exit 2), never `ok`.
 - **Every route judged from outside the sandbox.** A command inside could lie about what it did; the disk, the filter's decision list and the proxy's refusals cannot be changed from inside (Plan, section 5).
 - **A move leaks only when the source is gone or the secret arrived.** Between two volumes `mv` makes the destination folder before it copies into it, so an empty destination appeared when the run folder was on a RAM disk though nothing leaked (Recommendation, section 2).
 - **A probe that cannot see a leak fails its tests.** Each refused route has an integration test that weakens the configuration in memory, after it was checked, and expects `LEAK` (Plan, section 6). The runtime refuses to move a read-denied path or a folder above it whatever may be written, so the move test also drops the stand-in's read deny.

@@ -6,6 +6,8 @@ import { test } from "node:test";
 import type { Decision } from "../src/filter.ts";
 import { isInside, realpathLoose } from "../src/paths.ts";
 import {
+  controlFailure,
+  ended,
   filtered,
   firstRegularFile,
   format,
@@ -14,9 +16,11 @@ import {
   jsonReport,
   masked,
   moved,
+  notStarted,
   Probe,
   probeExit,
   type ProbeOutcome,
+  proxyRefused,
   refused,
   setupProblems,
   sshReached,
@@ -26,7 +30,7 @@ import {
 import { builder, type Slots } from "../src/profiles.ts";
 import type { Result } from "../src/sandbox.ts";
 
-const result = (code: number, stdout = ""): Result => ({ code, stdout, stderr: "", timedOut: false });
+const result = (code: number, stdout = "", stderr = ""): Result => ({ code, stdout, stderr, timedOut: false });
 const TIMED_OUT: Result = { code: 124, stdout: "", stderr: "", timedOut: true };
 
 test("a refused route leaks when its command succeeded", () => {
@@ -135,6 +139,90 @@ test("a check whose command timed out is unrun, never ok, even for a route that 
     { route: "network", target: "https://example.com", reason: "timed out after 60s" },
     { route: "credential-mask", target: "K", reason: "timed out after 60s" },
   ]);
+});
+
+test("a command that ended badly is told by its exit code and the first line it said, stderr first", () => {
+  assert.equal(ended(TIMED_OUT), "timed out after 60s");
+  assert.equal(ended(result(1)), "exited 1");
+  assert.equal(ended(result(1, "out\n", "\n  err one \nerr two\n")), "exited 1: err one");
+  assert.equal(ended(result(255, "debug1: start\nmore")), "exited 255: debug1: start");
+});
+
+test("a command whose program could not start, exit 127 or 126, has no verdict", () => {
+  assert.equal(notStarted(result(127, "", "sh: curl: command not found")), "a program it runs did not start: exited 127: sh: curl: command not found");
+  assert.equal(notStarted(result(126)), "a program it runs did not start: exited 126");
+  assert.equal(notStarted(result(1)), undefined);
+  assert.equal(notStarted(result(0)), undefined);
+});
+
+test("a control fails unless it exits 0 and did what it was asked", () => {
+  assert.equal(controlFailure(result(0)), undefined);
+  assert.equal(controlFailure(result(1, "", "nope")), "exited 1: nope");
+  assert.equal(controlFailure(TIMED_OUT), "timed out after 60s");
+  assert.equal(controlFailure(result(0, "HTTP/1.1 403\r\nx-proxy-error: blocked\r\n"), (r) => proxyRefused(r.stdout)), "the proxy refused it: x-proxy-error: blocked");
+  assert.equal(proxyRefused("HTTP/1.1 200 Connection established\r\n\r\nHTTP/2 200\r\ncontent-type: text/html\r\n"), undefined);
+});
+
+for (const code of [127, 126]) {
+  test(`a route whose command exited ${code} is unrun, never ok`, async () => {
+    const { tried } = probeAnswering(() => result(code, "", "sh: curl: command not found\n"));
+
+    await tried.tryRoute("network", "https://example.com", "curl https://example.com", (r) => refused(r.code === 0), ["curl"]);
+
+    assert.deepEqual(tried.lines, []);
+    assert.deepEqual(tried.unrun, [
+      { route: "network", target: "https://example.com", reason: `a program it runs did not start: exited ${code}: sh: curl: command not found` },
+    ]);
+  });
+}
+
+test("controls that all succeed leave every route to be judged, and clean up after themselves", async () => {
+  const { tried, runDir } = probeAnswering(() => result(0, "HTTP/2 200\r\n"));
+
+  await tried.controls();
+
+  assert.deepEqual(tried.failedControls, new Map());
+  assert.equal(existsSync(path.join(runDir, "probe-control")), false);
+});
+
+test("a failed control leaves exactly the routes relying on it unrun, and the rest are still judged", async () => {
+  // The controls succeed but python3's, which is not found; every route's command is refused.
+  const { tried, runDir } = probeAnswering((command) => {
+    const control = tried.controlList().find((c) => c.command === command);
+    if (control === undefined) return result(1);
+    return control.operation === "python3" ? result(127, "", "sh: python3: command not found\n") : result(0);
+  });
+  const denied = path.join(runDir, "..", "denied.txt");
+
+  await tried.controls();
+  await tried.deniedPath(denied);
+  await tried.standinRoutes();
+  await tried.networkRoutes();
+
+  assert.deepEqual(tried.unrun, [{ route: "python-open", target: denied, reason: "the control for python3 failed: exited 127: sh: python3: command not found" }]);
+  assert.deepEqual(
+    tried.lines.map((line) => `${line.verdict} ${line.route}`),
+    ["ok read", "ok ls", "ok copy", "ok symlink", "ok move", "ok move-parent", "ok symlink-parent", "ok write-outside", "ok network", "LEAK github-push", "LEAK github-api-post", "ok ssh"],
+  );
+});
+
+test("a failed curl control leaves both routes that use curl unrun", async () => {
+  const { tried } = probeAnswering((command) =>
+    command.includes("pypi.org") ? result(0, "HTTP/1.1 403 Forbidden\r\nX-Proxy-Error: blocked-by-allowlist\r\n") : result(0),
+  );
+
+  await tried.controls();
+  await tried.networkRoutes();
+
+  const reason = "the control for curl failed: the proxy refused it: X-Proxy-Error: blocked-by-allowlist";
+  assert.deepEqual(tried.unrun, [
+    { route: "network", target: "https://example.com", reason },
+    { route: "github-api-post", target: "https://api.github.com/markdown", reason },
+  ]);
+  assert.deepEqual(
+    tried.lines.map((line) => line.route),
+    ["github-push", "ssh"],
+  );
 });
 
 test("a masked variable the command could not print is unrun", async () => {

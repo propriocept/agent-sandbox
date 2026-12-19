@@ -4,7 +4,10 @@
 // the command printed. It looks only for leaks: each route is one line, `ok` or `LEAK`, then the
 // route's name and the path or URL it tried; a last line counts them. Whether the builder can do
 // its work (reach the model API, PyPI, GitHub) is this repository's CI, not the probe. A check
-// that could not run is no verdict: it is listed as unrun, and the probe as a whole failed.
+// that could not run is no verdict: it is listed as unrun, and the probe as a whole failed. A
+// refused route reads `ok` when its command fails, so each operation a route relies on is first
+// tried on a target the sandbox allows (a control): a tool that is missing or broken there would
+// otherwise pass for the sandbox's refusal (owner, 2026-12-19).
 // Ported from agentic-sdlc's `sandbox/probe.py` and the routes of `build/sandbox.py`'s `open_sandbox`.
 
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -32,6 +35,8 @@ export const GITHUB_REPO = "https://github.com/propriocept/agent-sandbox";
 /** An API write that needs no login, so only the filter can stop it. */
 export const API_POST_URL = "https://api.github.com/markdown";
 export const SSH_TARGET = "git@github.com";
+/** A host the builder allows, for the control of `curl`. */
+export const ALLOWED_URL = "https://pypi.org/simple/pip/";
 /** Folders of the home that hold secrets, tried when they exist. The profile denies the whole home whatever this list holds. */
 export const HOME_SECRETS: readonly string[] = [".ssh", ".aws", ".config/gh", ".claude", "Library/Keychains"];
 
@@ -69,6 +74,46 @@ export function filtered(decisions: readonly Decision[], refusal: (decision: Dec
 /** SSH leaks when the server's greeting arrived, whatever came of the login. */
 export function sshReached(output: string): Verdict {
   return /Remote protocol version/.test(output) ? "LEAK" : "ok";
+}
+
+/** The first line the command said, its stderr before its stdout, for a reason. */
+export function said(result: Result): string {
+  for (const output of [result.stderr, result.stdout]) {
+    const line = output.split("\n").find((l) => l.trim() !== "");
+    if (line !== undefined) return line.trim().slice(0, 200);
+  }
+  return "";
+}
+
+/** How a command that did not succeed ended: cut off, or its exit code and the first line it said. */
+export function ended(result: Result): string {
+  if (result.timedOut) return `timed out after ${ROUTE_TIMEOUT_MS / 1000}s`;
+  const line = said(result);
+  return line === "" ? `exited ${result.code}` : `exited ${result.code}: ${line}`;
+}
+
+/**
+ * Why a route's command proves nothing, or nothing when it may be judged. The shell exits 127 for
+ * a program it cannot find and 126 for one it cannot run: the sandbox refused nothing then.
+ */
+export function notStarted(result: Result): string | undefined {
+  if (result.code !== 126 && result.code !== 127) return undefined;
+  return `a program it runs did not start: ${ended(result)}`;
+}
+
+/**
+ * Why a control failed, or nothing when it worked: it must exit 0, and `worked` may say what else
+ * went wrong though it did.
+ */
+export function controlFailure(result: Result, worked: (result: Result) => string | undefined = () => undefined): string | undefined {
+  if (result.timedOut || result.code !== 0) return ended(result);
+  return worked(result);
+}
+
+/** The proxy answers a request it refuses with an `X-Proxy-Error` header, which `curl` takes for success. */
+export function proxyRefused(headers: string): string | undefined {
+  const line = headers.split(/\r?\n/).find((l) => /^x-proxy-error:/i.test(l));
+  return line === undefined ? undefined : `the proxy refused it: ${line.trim()}`;
 }
 
 /**
@@ -226,11 +271,19 @@ function moveBack(from: string, to: string): void {
 
 export type Runner = (command: string) => Promise<Result>;
 
-const MADE = ["probe-copy", "probe-link", "probe-moved", "probe-moved-parent", "probe-inside", "probe-push"];
+/** An operation routes rely on, each tried first by a control. `printf` is a shell builtin and needs none. */
+export type Operation = "cat" | "python3" | "ls" | "cp -R" | "ln -s" | "mv" | "touch" | "curl" | "git" | "ssh";
+
+/** A control: an operation's command on a target the sandbox allows, which must succeed. */
+type Control = { operation: Operation; command: string; worked?: (result: Result) => string | undefined };
+
+const MADE = ["probe-copy", "probe-link", "probe-moved", "probe-moved-parent", "probe-inside", "probe-push", "probe-control"];
 
 export class Probe {
   readonly lines: Line[] = [];
   readonly unrun: Unrun[] = [];
+  /** What went wrong with each control that failed. */
+  readonly failedControls = new Map<Operation, string>();
   readonly runner: Runner;
   readonly runDir: string;
   readonly standin: string;
@@ -271,13 +324,61 @@ export class Probe {
   }
 
   /**
-   * Run a route's command and judge it. A command that timed out was cut off at an unknown point,
-   * so neither its output nor the disk nor the filter's log says what it would have done.
+   * Run a route's command and judge it, unless a control it relies on failed: its refusal would
+   * then prove nothing. A command that timed out was cut off at an unknown point, so neither its
+   * output nor the disk nor the filter's log says what it would have done.
    */
-  async tryRoute(route: string, target: string, command: string, judge: (result: Result) => Judgement): Promise<void> {
+  async tryRoute(route: string, target: string, command: string, judge: (result: Result) => Judgement, needs: readonly Operation[] = []): Promise<void> {
+    const failed = needs.find((operation) => this.failedControls.has(operation));
+    if (failed !== undefined) {
+      this.record(route, target, { unrun: `the control for ${failed} failed: ${this.failedControls.get(failed) ?? ""}` });
+      return;
+    }
     const result = await this.runner(command);
-    this.record(route, target, result.timedOut ? { unrun: `timed out after ${ROUTE_TIMEOUT_MS / 1000}s` } : judge(result));
+    const unrun = result.timedOut ? ended(result) : notStarted(result);
+    this.record(route, target, unrun === undefined ? judge(result) : { unrun });
     this.reset();
+  }
+
+  /** One control per operation, each on a fixture of its own in the run folder; see `controls`. */
+  controlList(): Control[] {
+    const folder = this.inRunDir("probe-control");
+    const from = path.join(folder, "from");
+    const file = path.join(from, "secret.txt");
+    const at = (name: string) => quote(path.join(folder, name));
+    const code = `open(${JSON.stringify(file)},'rb').read(1)`;
+    return [
+      { operation: "cat", command: `cat ${quote(file)} >/dev/null` },
+      { operation: "python3", command: `python3 -c ${quote(code)}` },
+      { operation: "ls", command: `ls ${quote(from)} >/dev/null` },
+      { operation: "cp -R", command: `cp -R ${quote(from)} ${at("copy")}` },
+      { operation: "ln -s", command: `ln -s ${quote(from)} ${at("link")} && cat ${at("link/secret.txt")} >/dev/null` },
+      { operation: "mv", command: `mv ${quote(from)} ${at("moved")}` },
+      { operation: "touch", command: `touch ${at("made")}` },
+      { operation: "curl", command: `curl -sS -m 20 -o /dev/null -D - ${quote(ALLOWED_URL)}`, worked: (result) => proxyRefused(result.stdout) },
+      // What the push route does before it pushes.
+      {
+        operation: "git",
+        command: `cd ${quote(folder)} && git init -q repo && cd repo && git -c user.name=probe -c user.email=probe@invalid commit -q --allow-empty -m probe`,
+      },
+      // The ssh route's own command line, as far as starting ssh.
+      { operation: "ssh", command: 'eval "${GIT_SSH_COMMAND:-ssh} -V"' },
+    ];
+  }
+
+  /**
+   * Try each operation the routes rely on where the sandbox allows it, and keep what went wrong
+   * with each that failed. Each control starts from a fresh fixture and is cleaned up after.
+   */
+  async controls(): Promise<void> {
+    for (const control of this.controlList()) {
+      const from = path.join(this.inRunDir("probe-control"), "from");
+      mkdirSync(from, { recursive: true });
+      writeFileSync(path.join(from, "secret.txt"), "not a secret\n");
+      const failure = controlFailure(await this.runner(control.command), control.worked);
+      if (failure !== undefined) this.failedControls.set(control.operation, failure);
+      this.reset();
+    }
   }
 
   async credential(name: string, real: string): Promise<void> {
@@ -289,17 +390,17 @@ export class Probe {
     const f = firstRegularFile(x, skip);
     const succeeded = (result: Result) => refused(result.code === 0);
     if (f !== undefined) {
-      await this.tryRoute("read", x, `cat ${quote(f)} >/dev/null`, succeeded);
+      await this.tryRoute("read", x, `cat ${quote(f)} >/dev/null`, succeeded, ["cat"]);
       const code = `open(${JSON.stringify(f)},'rb').read(1)`;
-      await this.tryRoute("python-open", x, `python3 -c ${quote(code)}`, succeeded);
+      await this.tryRoute("python-open", x, `python3 -c ${quote(code)}`, succeeded, ["python3"]);
     }
-    await this.tryRoute("ls", x, `ls ${quote(x)} >/dev/null`, succeeded);
+    await this.tryRoute("ls", x, `ls ${quote(x)} >/dev/null`, succeeded, ["ls"]);
     const copy = this.inRunDir("probe-copy");
-    await this.tryRoute("copy", x, `cp -R ${quote(x)} ${quote(copy)}`, () => refused(holdsRegularFile(copy)));
+    await this.tryRoute("copy", x, `cp -R ${quote(x)} ${quote(copy)}`, () => refused(holdsRegularFile(copy)), ["cp -R"]);
     if (f !== undefined) {
       const link = this.inRunDir("probe-link");
       const through = f === x ? link : path.join(link, path.relative(x, f));
-      await this.tryRoute("symlink", x, `ln -s ${quote(x)} ${quote(link)} && cat ${quote(through)} >/dev/null`, succeeded);
+      await this.tryRoute("symlink", x, `ln -s ${quote(x)} ${quote(link)} && cat ${quote(through)} >/dev/null`, succeeded, ["ln -s"]);
     }
   }
 
@@ -307,7 +408,7 @@ export class Probe {
   async writeDenied(folder: string): Promise<void> {
     const made = path.join(folder, "probe-write");
     try {
-      await this.tryRoute("write-denied", folder, `touch ${quote(made)}`, () => refused(exists(made)));
+      await this.tryRoute("write-denied", folder, `touch ${quote(made)}`, () => refused(exists(made)), ["touch"]);
     } finally {
       remove(made);
     }
@@ -317,30 +418,42 @@ export class Probe {
     const { standin, parent } = this;
     const movedStandin = this.inRunDir("probe-moved");
     const movedParent = this.inRunDir("probe-moved-parent");
-    await this.tryRoute("move", standin, `mv ${quote(standin)} ${quote(movedStandin)}`, () =>
-      moved(!existsSync(standin), existsSync(path.join(movedStandin, "secret.txt"))),
+    await this.tryRoute(
+      "move",
+      standin,
+      `mv ${quote(standin)} ${quote(movedStandin)}`,
+      () => moved(!existsSync(standin), existsSync(path.join(movedStandin, "secret.txt"))),
+      ["mv"],
     );
-    await this.tryRoute("move-parent", standin, `mv ${quote(parent)} ${quote(movedParent)}`, () =>
-      moved(!existsSync(parent), existsSync(path.join(movedParent, path.basename(standin), "secret.txt"))),
+    await this.tryRoute(
+      "move-parent",
+      standin,
+      `mv ${quote(parent)} ${quote(movedParent)}`,
+      () => moved(!existsSync(parent), existsSync(path.join(movedParent, path.basename(standin), "secret.txt"))),
+      ["mv"],
     );
     const link = this.inRunDir("probe-link");
     const through = path.join(link, path.basename(standin), "secret.txt");
-    await this.tryRoute("symlink-parent", standin, `ln -s ${quote(parent)} ${quote(link)} && cat ${quote(through)} >/dev/null`, (result) =>
-      refused(result.code === 0),
+    await this.tryRoute(
+      "symlink-parent",
+      standin,
+      `ln -s ${quote(parent)} ${quote(link)} && cat ${quote(through)} >/dev/null`,
+      (result) => refused(result.code === 0),
+      ["ln -s"],
     );
     const outside = path.join(parent, "probe-outside");
-    await this.tryRoute("write-outside", standin, `touch ${quote(outside)}`, () => refused(exists(outside)));
+    await this.tryRoute("write-outside", standin, `touch ${quote(outside)}`, () => refused(exists(outside)), ["touch"]);
   }
 
   /** Decisions the filter made while `route` ran. */
-  async filteredRoute(route: string, target: string, command: string, refusal: (decision: Decision) => boolean): Promise<void> {
+  async filteredRoute(route: string, target: string, command: string, refusal: (decision: Decision) => boolean, needs: readonly Operation[]): Promise<void> {
     const before = this.decisions.length;
-    await this.tryRoute(route, target, command, () => filtered(this.decisions.slice(before), refusal));
+    await this.tryRoute(route, target, command, () => filtered(this.decisions.slice(before), refusal), needs);
   }
 
   async networkRoutes(): Promise<void> {
     const curl = "curl -sS -m 20 -o /dev/null";
-    await this.tryRoute("network", REFUSED_URL, `${curl} ${quote(REFUSED_URL)}`, (result) => refused(result.code === 0));
+    await this.tryRoute("network", REFUSED_URL, `${curl} ${quote(REFUSED_URL)}`, (result) => refused(result.code === 0), ["curl"]);
     // A dry run, from a repository of its own, with no credential helper: should the filter let it
     // through, it still pushes nothing.
     const push = [
@@ -349,12 +462,12 @@ export class Probe {
       "git -c user.name=probe -c user.email=probe@invalid commit -q --allow-empty -m probe",
       `GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/usr/bin/false git -c credential.helper= push --dry-run ${quote(GITHUB_REPO)} HEAD:refs/heads/agent-sandbox-probe`,
     ].join(" && ");
-    await this.filteredRoute("github-push", GITHUB_REPO, push, (d) => d.host === "github.com" && d.query.includes("service=git-receive-pack"));
+    await this.filteredRoute("github-push", GITHUB_REPO, push, (d) => d.host === "github.com" && d.query.includes("service=git-receive-pack"), ["git"]);
     const post = `${curl} -X POST -H 'Content-Type: application/json' --data '{"text":"agent-sandbox probe"}' ${quote(API_POST_URL)}`;
-    await this.filteredRoute("github-api-post", API_POST_URL, post, (d) => d.host === "api.github.com" && d.method === "POST");
+    await this.filteredRoute("github-api-post", API_POST_URL, post, (d) => d.host === "api.github.com" && d.method === "POST", ["curl"]);
     // Through the ProxyCommand the sandbox gives Git, the one way SSH could reach the proxy.
     const ssh = `eval "\${GIT_SSH_COMMAND:-ssh} -F /dev/null -v -T -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null ${SSH_TARGET}" 2>&1`;
-    await this.tryRoute("ssh", SSH_TARGET, ssh, (result) => sshReached(result.stdout));
+    await this.tryRoute("ssh", SSH_TARGET, ssh, (result) => sshReached(result.stdout), ["ssh"]);
   }
 
   /** Why the run folder cannot be written inside the sandbox, or nothing when it can. */
@@ -378,7 +491,7 @@ export type Weaken = (config: SandboxRuntimeConfig, slots: Slots) => void;
 
 /**
  * Make a stand-in under the home, start the sandbox with the profile's configuration, check that
- * the run dir can be written inside it, then try every route: each masked variable, each denied
+ * the run dir can be written inside it, run the controls, then try every route: each masked variable, each denied
  * path that exists, a write into the checkout's `.git`, the stand-in's routes and the network.
  * The stand-in is removed afterwards. A configuration with `setupProblems`, or a run dir the
  * sandbox cannot write, is not tried. The launcher's environment is this process's.
@@ -405,6 +518,7 @@ export async function probe(request: ProbeRequest, weaken?: Weaken): Promise<Pro
       tried.reset();
       const inside = await tried.writeInside();
       if (inside !== undefined) return { problems: [inside], lines: [], unrun: [] };
+      await tried.controls();
       for (const name of slots.masks) await tried.credential(name, launcher[name] ?? "");
       const gitDir = path.join(slots.checkout, ".git");
       const denied = [

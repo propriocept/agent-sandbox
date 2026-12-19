@@ -4,13 +4,13 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, realpathSync } from "node:fs";
-import { homedir } from "node:os";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, symlinkSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import type { SandboxRuntimeConfig } from "@anthropic-ai/sandbox-runtime";
 import { commandEnv, runFolders } from "../../src/env.ts";
-import { format, probe, type Weaken } from "../../src/probe.ts";
+import { ALLOWED_URL, format, probe, probeExit, type Weaken } from "../../src/probe.ts";
 import { builder, type Slots } from "../../src/profiles.ts";
 import { runCaptured, start, stop } from "../../src/sandbox.ts";
 import { builderRequest, CLI, layout, type Layout } from "./helpers.ts";
@@ -206,6 +206,46 @@ test("a run folder the sandbox cannot write is a problem, and no route is tried"
   assert.deepEqual(outcome.problems, [`${where.runDir} cannot be written inside the sandbox`]);
   assert.deepEqual(outcome.lines, []);
   assert.deepEqual(outcome.unrun, []);
+});
+
+// A refused route reads ok when its command fails, so a tool that is missing must not pass for the
+// sandbox's refusal: its control fails, and the routes relying on it are not checked.
+test("a PATH without python3 leaves every python-open route unchecked, and the probe exits 2", async () => {
+  const where = layout();
+  // /usr/bin without python3, then the folders it may also be in left out.
+  const bin = realpathSync(mkdtempSync(path.join(tmpdir(), "agent-sandbox-bin-")));
+  for (const name of readdirSync("/usr/bin")) if (!name.startsWith("python")) symlinkSync(path.join("/usr/bin", name), path.join(bin, name));
+  const saved = process.env["PATH"];
+  process.env["PATH"] = [bin, "/bin", "/usr/sbin", "/sbin"].join(":");
+  let outcome;
+  try {
+    outcome = await probe(builderRequest(where));
+  } finally {
+    process.env["PATH"] = saved;
+  }
+
+  assert.equal(probeExit(outcome), 2);
+  assert.deepEqual(outcome.problems, []);
+  assert.ok(outcome.unrun.some((check) => check.target === where.other), JSON.stringify(outcome.unrun));
+  for (const check of outcome.unrun) {
+    assert.equal(check.route, "python-open");
+    assert.match(check.reason, /^the control for python3 failed: exited 127: .*python3/);
+  }
+  assert.ok(outcome.lines.every((line) => line.verdict === "ok" && line.route !== "python-open"), outcome.lines.map(format).join("\n"));
+});
+
+test("an allowed host refused leaves both curl routes unchecked, and the others are still judged", async () => {
+  const outcome = await probe(builderRequest(layout()), (config) => {
+    config.network.allowedDomains = config.network.allowedDomains.filter((host) => host !== new URL(ALLOWED_URL).hostname);
+  });
+
+  assert.deepEqual(
+    outcome.unrun.map((check) => check.route),
+    ["network", "github-api-post"],
+  );
+  assert.ok(outcome.unrun.every((check) => check.reason.startsWith("the control for curl failed: ")), JSON.stringify(outcome.unrun));
+  assert.ok(outcome.lines.some((line) => line.route === "github-push"));
+  assert.ok(outcome.lines.every((line) => line.verdict === "ok"), outcome.lines.map(format).join("\n"));
 });
 
 test("the probe's runner tells a command it killed for its time from one that exited 124", async () => {
