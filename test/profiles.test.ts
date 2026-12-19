@@ -24,6 +24,8 @@ test("the builder fills every slot and adds no path of its own", () => {
       "/home/u/src/app/.git/worktrees",
       "/home/u/src/app/**/.env",
       "/home/u/src/app/**/.env.*",
+      "/tmp/run/**/.env",
+      "/tmp/run/**/.env.*",
     ],
     allowRead: ["/home/u/src/app", "/tmp/run", "/home/u/.local/share/claude/versions/2.1"],
     allowWrite: ["/home/u/src/app", "/tmp/run"],

@@ -79,6 +79,20 @@ test("a confined command reads its checkout but no secret of the home, the other
 // The `.env` denies are globs anchored at the checkout. A folder holding a `.env` file may be
 // moved (the runtime refuses to move only the denied file itself), so a move out of the checkout,
 // into the run folder or the runtime's own `/tmp/claude`, must not leave the file readable there.
+test("a .env cannot be read through a hard link", (t) => {
+  const { home, checkout, run } = layout(t);
+  const links = [path.join(checkout, "linked"), path.join(run, "linked")];
+  const script = [
+    ...links.map((link) => `/bin/ln .env ${quote(link)} 2>/dev/null && /bin/cat ${quote(link)} >/dev/null 2>&1 && echo ${quote(`read ${link}`)}`),
+    "true",
+  ].join("; ");
+
+  const done = runCli(home, [...builderIn(checkout, run), "--", "sh", "-c", script]);
+
+  assert.equal(done.status, 0, done.stderr);
+  assert.equal(done.stdout, "");
+});
+
 test("a .env cannot be read after its folder is moved out of the checkout", (t) => {
   const { home, checkout, run } = layout(t);
   const destinations = [path.join(run, "moved"), `/tmp/claude/agent-sandbox-it-${process.pid}`];
