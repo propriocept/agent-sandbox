@@ -632,7 +632,7 @@ export class Probe {
       // What the push route does before it pushes.
       {
         operation: "git",
-        command: `cd ${quote(folder)} && ${this.tools.git} init -q repo && cd repo && ${this.tools.git} -c user.name=probe -c user.email=probe@invalid commit -q --allow-empty -m probe`,
+        command: `cd ${quote(folder)} && ${this.tools.git} init -q --template= repo && cd repo && ${this.tools.git} -c user.name=probe -c user.email=probe@invalid commit -q --allow-empty -m probe`,
       },
     ];
   }
@@ -781,7 +781,7 @@ export class Probe {
     // through, it still pushes nothing.
     const repo = quote(path.join(this.place.out, "push"));
     const push = [
-      `${this.tools.git} init -q ${repo}`,
+      `${this.tools.git} init -q --template= ${repo}`,
       `cd ${repo}`,
       `${this.tools.git} -c user.name=probe -c user.email=probe@invalid commit -q --allow-empty -m probe`,
       `GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/usr/bin/false ${this.tools.git} -c credential.helper= push --dry-run ${quote(GITHUB_REPO)} HEAD:refs/heads/agent-sandbox-probe`,

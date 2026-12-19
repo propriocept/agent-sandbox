@@ -6,7 +6,7 @@
 import "./ci-only.ts";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, readdirSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
@@ -131,12 +131,12 @@ test("a probe stopped by SIGTERM exits 2 and removes its throwaway folder", { ti
   let stderr = "";
   child.stderr.on("data", (chunk: Buffer) => (stderr += chunk.toString()));
   const exited = new Promise<number | null>((resolve) => child.on("exit", (code) => resolve(code)));
-  // Once the throwaway folder holds its fixtures, routes are running.
-  for (let waited = 0; !readdirSync(where.checkout).some((name) => name.startsWith(THROWAWAY_PREFIX)); waited += 100) {
-    assert.ok(waited < 30_000, "the probe made no throwaway folder");
-    await sleep(100);
+  // Once the throwaway folder holds its fixtures, the sandbox is up and routes are running.
+  const fixtures = () => readdirSync(where.checkout).some((name) => name.startsWith(THROWAWAY_PREFIX) && existsSync(path.join(where.checkout, name, "secret")));
+  for (let waited = 0; !fixtures(); waited += 20) {
+    assert.ok(waited < 30_000, "the probe made no fixtures");
+    await sleep(20);
   }
-  await sleep(3_000);
 
   child.kill("SIGTERM");
 
