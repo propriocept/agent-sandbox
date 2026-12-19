@@ -84,3 +84,21 @@ export function layout(t: TestContext): Layout {
 export function runCli(home: string, args: string[], env: Record<string, string> = {}): SpawnSyncReturns<string> {
   return spawnSync(process.execPath, [CLI_AT_FAKE_HOME, "run", ...args], { encoding: "utf8", env: { ...process.env, HOME: home, ...env } });
 }
+
+// The probe's request for a layout. The probe's tests still use the layout they were written with;
+// they move to the fake home with the probe's rework.
+import { builder, type Slots } from "../../src/profiles.ts";
+import type { ProbeRequest } from "../../src/probe.ts";
+
+/** The builder's probe request for a layout, masking `masks`. */
+export function builderRequest(where: Layout, masks: readonly string[] = []): ProbeRequest {
+  const slots: Slots = {
+    home: where.home,
+    checkout: where.checkout,
+    runDir: where.run,
+    toolDirs: [],
+    otherWorktrees: [where.otherWorktree],
+    masks,
+  };
+  return { profile: builder, slots, names: [] };
+}

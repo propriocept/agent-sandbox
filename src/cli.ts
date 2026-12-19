@@ -2,6 +2,7 @@
 // agent-sandbox run --profile <name> --checkout <dir> --run-dir <dir>
 //     [--tool-dir <dir>]... [--mask <NAME>]... [--env <NAME>]...
 //     [--expect-profile <sha256:...>] -- <command...>
+// agent-sandbox probe <the same options, no command>
 //
 // `run` exits with the command's own code, or 125 with one line on stderr when the launcher
 // itself fails: a platform other than macOS, a $HOME other than the user's home, a bad option, a
@@ -15,11 +16,13 @@ import { commandEnv, envProblems, runFolders } from "./env.ts";
 import { homeProblem, userHome } from "./home.ts";
 import { platformProblem } from "./platform.ts";
 import { PROFILES, slotProblems, type Built, type Slots } from "./profiles.ts";
+import { format, probe, summary } from "./probe.ts";
 import { runInherited, start, stop } from "./sandbox.ts";
 import { quoteAll } from "./shell.ts";
 import { otherWorktrees, WorktreeError } from "./worktrees.ts";
 
 export const LAUNCHER_FAILED = 125;
+export const PROBE_CANNOT = 2;
 
 /** A failure of the launcher itself, before the sandbox starts. */
 export class LauncherError extends Error {}
@@ -187,7 +190,36 @@ async function stopQuietly(): Promise<void> {
   }
 }
 
-const USAGE = "usage: agent-sandbox run --profile <name> --checkout <dir> --run-dir <dir> [options] -- <command...>";
+async function probeCommand(args: string[]): Promise<number> {
+  let request: Request;
+  try {
+    request = parseRequest(args, process.env);
+    if (request.command.length > 0) throw new UsageError("probe takes no command");
+  } catch (error) {
+    if (!(error instanceof UsageError)) throw error;
+    console.error(`agent-sandbox probe: ${error.message}`);
+    return PROBE_CANNOT;
+  }
+  let outcome;
+  try {
+    outcome = await probe(request);
+  } catch (error) {
+    console.error(`agent-sandbox probe: ${error instanceof Error ? error.message : String(error)}`);
+    return PROBE_CANNOT;
+  }
+  if (outcome.problems.length > 0) {
+    console.error(outcome.problems.join("\n"));
+    return PROBE_CANNOT;
+  }
+  for (const line of outcome.lines) console.log(format(line));
+  console.log(summary(outcome.lines));
+  return outcome.lines.every((line) => line.verdict === "ok") ? 0 : 1;
+}
+
+const USAGE = [
+  "usage: agent-sandbox run --profile <name> --checkout <dir> --run-dir <dir> [options] -- <command...>",
+  "       agent-sandbox probe --profile <name> --checkout <dir> --run-dir <dir> [options]",
+].join("\n");
 
 /**
  * Run the verb `argv` names. `home` gives the home the profile denies; the launcher's own is
@@ -196,6 +228,7 @@ const USAGE = "usage: agent-sandbox run --profile <name> --checkout <dir> --run-
 export async function main(argv: string[], home: () => string = () => launcherHome(process.env)): Promise<number> {
   const [verb, ...rest] = argv;
   if (verb === "run") return run(rest, home);
+  if (verb === "probe") return probeCommand(rest);
   console.error(USAGE);
   return LAUNCHER_FAILED;
 }
