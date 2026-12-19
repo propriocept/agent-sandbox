@@ -43,6 +43,9 @@ export function builder(slots: Slots): Built {
       deniedDomains: [],
       // No tunnel the filter cannot see into, so no SSH through the proxy.
       refuseOpaqueTunnels: true,
+      // A request whose Host, TLS server name or authority names another host than the one it is
+      // sent to gets 421, so an allowed host on a shared CDN cannot front for another site.
+      requireHostMatch: true,
       // Needed for masking, and for the filter to see the paths of HTTPS requests.
       tlsTerminate: {},
       filterRequest: filter,

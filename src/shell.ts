@@ -1,5 +1,5 @@
 // Shell words: quoting a word for `sh`, and splitting a command line into words the way
-// Python's `shlex.split` does in POSIX mode, which the transcript scan was first written with.
+// Python's `shlex.split` does in POSIX mode.
 
 const SAFE = /^[A-Za-z0-9_@%+=:,./-]+$/;
 

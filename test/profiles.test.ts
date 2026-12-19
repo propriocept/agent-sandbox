@@ -52,6 +52,7 @@ test("the builder reaches the model API, PyPI and GitHub's read hosts, through t
   ]);
   assert.deepEqual(network.deniedDomains, []);
   assert.equal(network.refuseOpaqueTunnels, true);
+  assert.equal(network.requireHostMatch, true);
   assert.deepEqual(network.tlsTerminate, {});
   assert.equal(typeof network.filterRequest, "function");
 });
