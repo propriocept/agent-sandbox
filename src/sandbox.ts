@@ -7,18 +7,30 @@ import { SandboxManager, type SandboxRuntimeConfig } from "@anthropic-ai/sandbox
 
 export type Result = { code: number; stdout: string; stderr: string };
 
+/** The working folder this process had before `start`, which `stop` goes back to. */
+let startedFrom: string | undefined;
+
 /**
  * Start the runtime with `config`. `tmp` becomes the command's TMPDIR: the runtime sets TMPDIR
- * inside the sandbox from this process's CLAUDE_CODE_TMPDIR (or `/tmp/claude` without one).
+ * inside the sandbox from this process's CLAUDE_CODE_TMPDIR (or `/tmp/claude` without one). The
+ * runtime derives some write denies from this process's working folder (Git hooks and
+ * configuration, shell profiles, `.mcp.json`, `.vscode`, `.idea`, `.claude/commands`,
+ * `.claude/agents`, there and beneath it), so this process works from `checkout` until `stop`:
+ * the denies then cover the command's own tree, whoever started the launcher where, and a probe
+ * and a run of the same checkout get the same profile.
  */
-export async function start(config: SandboxRuntimeConfig, tmp: string): Promise<void> {
+export async function start(config: SandboxRuntimeConfig, tmp: string, checkout: string): Promise<void> {
   process.env["CLAUDE_CODE_TMPDIR"] = tmp;
+  startedFrom ??= process.cwd();
+  process.chdir(checkout);
   await SandboxManager.initialize(config);
 }
 
 export async function stop(): Promise<void> {
   SandboxManager.cleanupAfterCommand();
   await SandboxManager.reset();
+  if (startedFrom !== undefined) process.chdir(startedFrom);
+  startedFrom = undefined;
 }
 
 function exitCode(code: number | null, signal: NodeJS.Signals | null): number {

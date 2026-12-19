@@ -31,12 +31,6 @@ test("the builder fills every slot and adds no path of its own", () => {
   });
 });
 
-test("the builder denies the probe's stand-in when it has one", () => {
-  const { config } = builder({ ...SLOTS, standin: "/home/u/.s/parent/hidden" });
-
-  assert.deepEqual(config.filesystem.denyRead.slice(0, 2), ["/home/u", "/home/u/.s/parent/hidden"]);
-});
-
 test("the builder reaches the model API, PyPI and GitHub's read hosts, through the filter", () => {
   const { network } = builder(SLOTS).config;
 

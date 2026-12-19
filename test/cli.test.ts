@@ -1,17 +1,22 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { LauncherError, parseRequest, prepare, UsageError } from "../src/cli.ts";
+import { homeProblem } from "../src/home.ts";
 import { quote, quoteAll, split, SplitError } from "../src/shell.ts";
 
-function layout(): { root: string; checkout: string; run: string } {
+function layout(): { root: string; home: string; checkout: string; run: string } {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "cli-")));
-  mkdirSync(path.join(root, "app", ".git"), { recursive: true });
+  mkdirSync(path.join(root, "home", "app", ".git"), { recursive: true });
   mkdirSync(path.join(root, "run"));
-  return { root, checkout: path.join(root, "app"), run: path.join(root, "run") };
+  return { root, home: path.join(root, "home"), checkout: path.join(root, "home", "app"), run: path.join(root, "run") };
 }
+
+/** A home no layout is inside. */
+const ELSEWHERE = "/nonexistent-home";
+const atElsewhere = () => ELSEWHERE;
 
 test("a run request fills the profile's slots and keeps the command after --", () => {
   const { root, checkout, run } = layout();
@@ -19,6 +24,7 @@ test("a run request fills the profile's slots and keeps the command after --", (
   const request = parseRequest(
     ["--profile", "builder", "--checkout", checkout, "--run-dir", run, "--tool-dir", root, "--mask", "K", "--env", "E", "--", "make", "--version"],
     { K: "secret" },
+    ELSEWHERE,
   );
 
   assert.equal(request.slots.checkout, checkout);
@@ -36,24 +42,54 @@ for (const [why, args] of [
   ["a missing folder", ["--profile", "builder", "--checkout", "/does/not/exist", "--run-dir", "/tmp"]],
 ] as const) {
   test(`a request with ${why} is a usage error`, () => {
-    assert.throws(() => parseRequest([...args], {}), UsageError);
+    assert.throws(() => parseRequest([...args], {}, ELSEWHERE), UsageError);
   });
 }
 
 test("a request naming the home as a tool folder is a usage error naming it", () => {
-  const { checkout, run } = layout();
-  const home = realpathSync(process.env["HOME"] ?? "/");
+  const { home, checkout, run } = layout();
 
   assert.throws(
-    () => parseRequest(["--profile", "builder", "--checkout", checkout, "--run-dir", run, "--tool-dir", home], {}),
+    () => parseRequest(["--profile", "builder", "--checkout", checkout, "--run-dir", run, "--tool-dir", home], {}, home),
     { message: `--tool-dir ${home} is the home, a folder above it or /` },
   );
+});
+
+test("a run request keeps the profile binding it expects, and refuses one that is not a sha256", () => {
+  const { checkout, run } = layout();
+  const binding = `sha256:${"0a".repeat(32)}`;
+  const args = (expect: string) => ["--profile", "builder", "--checkout", checkout, "--run-dir", run, "--expect-profile", expect, "--", "true"];
+
+  assert.equal(parseRequest(args(binding), {}, ELSEWHERE).expectProfile, binding);
+  assert.equal(parseRequest(args(binding).filter((arg) => arg !== "--expect-profile" && arg !== binding), {}, ELSEWHERE).expectProfile, undefined);
+  assert.throws(() => parseRequest(args("0a".repeat(32)), {}, ELSEWHERE), { message: `--expect-profile ${"0a".repeat(32)} is not sha256: and 64 hex digits` });
+});
+
+test("$HOME may be unset or name the user's home, through links; any other folder is refused, naming both", () => {
+  const { root, home } = layout();
+  const link = path.join(root, "link");
+  symlinkSync(home, link);
+
+  assert.equal(homeProblem(undefined, home), undefined);
+  assert.equal(homeProblem("", home), undefined);
+  assert.equal(homeProblem(home, home), undefined);
+  assert.equal(homeProblem(link, home), undefined);
+  assert.equal(homeProblem(root, home), `$HOME is ${root}, not the user's home ${home}`);
+  assert.equal(homeProblem("/does/not/exist", home), `$HOME /does/not/exist does not exist; the user's home is ${home}`);
+});
+
+test("a home that cannot be read is the launcher's failure before the request is read", () => {
+  const failing = () => {
+    throw new LauncherError("$HOME is /x, not the user's home /y");
+  };
+
+  assert.throws(() => prepare(["--profile", "builder"], {}, "darwin", failing), { message: "$HOME is /x, not the user's home /y" });
 });
 
 test("preparing a run makes the run folder's home, temp folder and cache", () => {
   const { checkout, run } = layout();
 
-  const request = prepare(["--profile", "builder", "--checkout", checkout, "--run-dir", run, "--", "true"], {}, "darwin");
+  const request = prepare(["--profile", "builder", "--checkout", checkout, "--run-dir", run, "--", "true"], {}, "darwin", atElsewhere);
 
   assert.deepEqual(request.command, ["true"]);
   for (const folder of ["home", "tmp", "cache"]) assert.ok(existsSync(path.join(run, folder)), folder);
@@ -64,7 +100,7 @@ test("a run folder whose home cannot be made is the launcher's failure, naming i
   writeFileSync(path.join(run, "home"), "");
 
   assert.throws(
-    () => prepare(["--profile", "builder", "--checkout", checkout, "--run-dir", run, "--", "true"], {}, "darwin"),
+    () => prepare(["--profile", "builder", "--checkout", checkout, "--run-dir", run, "--", "true"], {}, "darwin", atElsewhere),
     (error: unknown) => error instanceof LauncherError && !(error instanceof UsageError) && error.message.startsWith(`cannot make ${path.join(run, "home")}: `),
   );
 });
@@ -73,13 +109,13 @@ test("a request with no command is a usage error", () => {
   const { checkout, run } = layout();
 
   assert.throws(
-    () => prepare(["--profile", "builder", "--checkout", checkout, "--run-dir", run], {}, "darwin"),
+    () => prepare(["--profile", "builder", "--checkout", checkout, "--run-dir", run], {}, "darwin", atElsewhere),
     (error: unknown) => error instanceof UsageError && error.message === "no command after --",
   );
 });
 
 test("a platform other than macOS is the launcher's failure before the request is read", () => {
-  assert.throws(() => prepare([], {}, "linux"), (error: unknown) => error instanceof LauncherError && error.message === "agent-sandbox runs on macOS only, not on linux");
+  assert.throws(() => prepare([], {}, "linux", atElsewhere), (error: unknown) => error instanceof LauncherError && error.message === "agent-sandbox runs on macOS only, not on linux");
 });
 
 test("a quoted word reads back as itself", () => {

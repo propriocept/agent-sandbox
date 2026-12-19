@@ -21,8 +21,6 @@ export type Slots = {
   otherWorktrees: readonly string[];
   /** Variables seen inside as a placeholder; the proxy puts the value back only for the model API. */
   masks: readonly string[];
-  /** A folder under the home for the probe, denied like the rest of it. */
-  standin?: string;
 };
 
 export type Built = { config: SandboxRuntimeConfig; decisions: Decision[] };
@@ -53,7 +51,6 @@ export function builder(slots: Slots): Built {
     filesystem: {
       denyRead: [
         slots.home,
-        ...(slots.standin === undefined ? [] : [slots.standin]),
         ...slots.otherWorktrees,
         path.join(gitDir, "worktrees"),
         path.join(checkout, "**", ".env"),

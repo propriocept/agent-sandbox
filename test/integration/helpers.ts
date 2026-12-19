@@ -1,7 +1,7 @@
 // What the integration tests share: a layout under a fake home, and running the CLI against it.
-// They never use the real home: the CLI takes the home from $HOME, so each run is given the fake
-// one, which holds fake secrets where real ones would be, with the checkout and another worktree
-// inside it. So the home is denied, the checkout is given back, and the denies nested inside the
+// They never use the real home: each run goes through `cli-at-fake-home.ts`, which takes the home
+// from $HOME, and is given the fake one, which holds fake secrets where real ones would be, with
+// the checkout and another worktree inside it. So the home is denied, the checkout is given back, and the denies nested inside the
 // checkout are what the tests exercise.
 
 import "./ci-only.ts";
@@ -11,7 +11,10 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import type { TestContext } from "node:test";
 
+/** The real CLI, which takes the home from the user database. */
 export const CLI = path.join(import.meta.dirname, "..", "..", "src", "cli.ts");
+/** The CLI with the home taken from $HOME, for a fake home. */
+export const CLI_AT_FAKE_HOME = path.join(import.meta.dirname, "cli-at-fake-home.ts");
 
 /** Never a real credential: each fake secret file holds it, and the tests check it is not read. */
 export const SECRET = "agent-sandbox-fake-secret";
@@ -34,6 +37,8 @@ export type Layout = {
   otherWorktree: string;
   /** The run's own folder, outside the home. */
   run: string;
+  /** The temp folder holding the home and the run folder, removed when the test ends. */
+  root: string;
 };
 
 /** A file that may be read: the checkout's `README`, which holds this. */
@@ -71,10 +76,10 @@ export function layout(t: TestContext): Layout {
   write(path.join(otherWorktree, "notes.txt"), SECRET);
   const run = path.join(root, "run");
   mkdirSync(run);
-  return { home, checkout, otherWorktree, run };
+  return { home, checkout, otherWorktree, run, root };
 }
 
 /** Run `agent-sandbox run` with `args`, the fake home `home` as $HOME and `env` added. */
 export function runCli(home: string, args: string[], env: Record<string, string> = {}): SpawnSyncReturns<string> {
-  return spawnSync(process.execPath, [CLI, "run", ...args], { encoding: "utf8", env: { ...process.env, HOME: home, ...env } });
+  return spawnSync(process.execPath, [CLI_AT_FAKE_HOME, "run", ...args], { encoding: "utf8", env: { ...process.env, HOME: home, ...env } });
 }

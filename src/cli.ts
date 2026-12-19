@@ -1,16 +1,18 @@
 #!/usr/bin/env node
 // agent-sandbox run --profile <name> --checkout <dir> --run-dir <dir>
 //     [--tool-dir <dir>]... [--other-worktree <dir>]... [--mask <NAME>]... [--env <NAME>]...
-//     -- <command...>
+//     [--expect-profile <sha256:...>] -- <command...>
 //
 // `run` exits with the command's own code, or 125 with one line on stderr when the launcher
-// itself fails: a platform other than macOS, a bad option, a run folder it cannot make, or a
-// sandbox that does not start.
+// itself fails: a platform other than macOS, a $HOME other than the user's home, a bad option, a
+// run folder it cannot make, a sandbox that does not start, or a profile other than the one
+// `--expect-profile` names.
 
 import { mkdirSync, realpathSync } from "node:fs";
-import { homedir } from "node:os";
 import { parseArgs } from "node:util";
+import { BINDING, profileBinding } from "./binding.ts";
 import { commandEnv, envProblems, runFolders } from "./env.ts";
+import { homeProblem, userHome } from "./home.ts";
 import { platformProblem } from "./platform.ts";
 import { PROFILES, slotProblems, type Built, type Slots } from "./profiles.ts";
 import { runInherited, start, stop } from "./sandbox.ts";
@@ -31,6 +33,7 @@ const SLOT_OPTIONS = {
   "other-worktree": { type: "string", multiple: true },
   mask: { type: "string", multiple: true },
   env: { type: "string", multiple: true },
+  "expect-profile": { type: "string" },
 } as const;
 
 /** A run's request: the profile, its slots, the variables to pass and the command, if any. */
@@ -39,6 +42,8 @@ export type Request = {
   slots: Slots;
   names: string[];
   command: string[];
+  /** The profile binding a probe printed, which the sandbox's own must equal; none to skip the check. */
+  expectProfile?: string;
 };
 
 function resolved(folder: string, option: string): string {
@@ -49,8 +54,19 @@ function resolved(folder: string, option: string): string {
   }
 }
 
-/** The request `args` make, with every problem of it raised as a `UsageError`. */
-export function parseRequest(args: string[], launcher: Readonly<Record<string, string | undefined>>): Request {
+/**
+ * The home the profile denies: the user's, from the user database. A `$HOME` naming another
+ * folder is the launcher's failure, raised as a `LauncherError`.
+ */
+export function launcherHome(launcher: Readonly<Record<string, string | undefined>>): string {
+  const home = userHome();
+  const problem = homeProblem(launcher["HOME"], home);
+  if (problem !== undefined) throw new LauncherError(problem);
+  return home;
+}
+
+/** The request `args` make for a user whose home is `home`, with every problem of it raised as a `UsageError`. */
+export function parseRequest(args: string[], launcher: Readonly<Record<string, string | undefined>>, home: string): Request {
   let parsed;
   try {
     parsed = parseArgs({ args, options: SLOT_OPTIONS, allowPositionals: true, strict: true });
@@ -65,7 +81,7 @@ export function parseRequest(args: string[], launcher: Readonly<Record<string, s
   if (values.checkout === undefined) throw new UsageError("--checkout is required");
   if (values["run-dir"] === undefined) throw new UsageError("--run-dir is required");
   const slots: Slots = {
-    home: realpathSync(homedir()),
+    home,
     checkout: resolved(values.checkout, "--checkout"),
     runDir: resolved(values["run-dir"], "--run-dir"),
     toolDirs: (values["tool-dir"] ?? []).map((dir) => resolved(dir, "--tool-dir")),
@@ -74,8 +90,10 @@ export function parseRequest(args: string[], launcher: Readonly<Record<string, s
   };
   const names = values.env ?? [];
   const problems = [...slotProblems(slots), ...envProblems(launcher, names, slots.masks)];
+  const expectProfile = values["expect-profile"];
+  if (expectProfile !== undefined && !BINDING.test(expectProfile)) problems.push(`--expect-profile ${expectProfile} is not sha256: and 64 hex digits`);
   if (problems.length > 0) throw new UsageError(problems.join("; "));
-  return { profile, slots, names, command: positionals };
+  return { profile, slots, names, command: positionals, ...(expectProfile === undefined ? {} : { expectProfile }) };
 }
 
 /** Make the run folder's home, temp folder and cache, raising a `LauncherError` when one cannot be made. */
@@ -93,19 +111,19 @@ export function makeRunFolders(runDir: string): void {
  * Everything `run` does before the sandbox starts: check the platform, read the request and make
  * the run folder's own folders. Each failure is raised as a `LauncherError`.
  */
-export function prepare(args: string[], launcher: Readonly<Record<string, string | undefined>>, platform: string): Request {
+export function prepare(args: string[], launcher: Readonly<Record<string, string | undefined>>, platform: string, home: () => string): Request {
   const problem = platformProblem(platform);
   if (problem !== undefined) throw new LauncherError(problem);
-  const request = parseRequest(args, launcher);
+  const request = parseRequest(args, launcher, home());
   if (request.command.length === 0) throw new UsageError("no command after --");
   makeRunFolders(request.slots.runDir);
   return request;
 }
 
-async function run(args: string[]): Promise<number> {
+async function run(args: string[], home: () => string): Promise<number> {
   let request: Request;
   try {
-    request = prepare(args, process.env, process.platform);
+    request = prepare(args, process.env, process.platform, home);
   } catch (error) {
     if (!(error instanceof LauncherError)) throw error;
     console.error(`agent-sandbox run: ${error.message}`);
@@ -113,13 +131,21 @@ async function run(args: string[]): Promise<number> {
   }
   const { slots } = request;
   const env = commandEnv(process.env, slots.runDir, request.names, slots.masks);
+  const { config } = request.profile(slots);
   try {
-    await start(request.profile(slots).config, runFolders(slots.runDir).tmp);
+    await start(config, runFolders(slots.runDir).tmp, slots.checkout);
   } catch (error) {
     console.error(`agent-sandbox run: the sandbox did not start: ${error instanceof Error ? error.message : String(error)}`);
     return LAUNCHER_FAILED;
   }
   try {
+    if (request.expectProfile !== undefined) {
+      const binding = await profileBinding(config, slots.runDir);
+      if (binding !== request.expectProfile) {
+        console.error(`agent-sandbox run: the profile is ${binding}, not the probed ${request.expectProfile}`);
+        return LAUNCHER_FAILED;
+      }
+    }
     return await runInherited(quoteAll(request.command), env, slots.checkout);
   } catch (error) {
     console.error(`agent-sandbox run: ${error instanceof Error ? error.message : String(error)}`);
@@ -131,13 +157,24 @@ async function run(args: string[]): Promise<number> {
 
 const USAGE = "usage: agent-sandbox run --profile <name> --checkout <dir> --run-dir <dir> [options] -- <command...>";
 
-export async function main(argv: string[]): Promise<number> {
+/**
+ * Run the verb `argv` names. `home` gives the home the profile denies; the launcher's own is
+ * `launcherHome`, and only the integration tests pass another, a fake home.
+ */
+export async function main(argv: string[], home: () => string = () => launcherHome(process.env)): Promise<number> {
   const [verb, ...rest] = argv;
-  if (verb === "run") return run(rest);
+  if (verb === "run") return run(rest, home);
   console.error(USAGE);
   return LAUNCHER_FAILED;
 }
 
+/** Wait until what was written to stdout and stderr is out: on macOS a pipe is written asynchronously. */
+export async function flushed(): Promise<void> {
+  await Promise.all([process.stdout, process.stderr].map((stream) => new Promise<void>((resolve) => stream.write("", () => resolve()))));
+}
+
 if (import.meta.main) {
-  process.exit(await main(process.argv.slice(2)));
+  const code = await main(process.argv.slice(2));
+  await flushed();
+  process.exit(code);
 }

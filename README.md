@@ -18,7 +18,7 @@ This repository is that boundary's configuration, its launcher and its tests. It
 ```
 agent-sandbox run --profile builder --checkout <dir> --run-dir <dir>
     [--tool-dir <dir>]... [--other-worktree <dir>]... [--mask <NAME>]... [--env <NAME>]...
-    -- <command...>
+    [--expect-profile <sha256:...>] -- <command...>
 ```
 
 - `--checkout`: the agent's working tree, which it may read and write. Its `.git` must be a folder (not a linked worktree), and the agent may read it but never write it.
@@ -27,8 +27,9 @@ agent-sandbox run --profile builder --checkout <dir> --run-dir <dir>
 - `--other-worktree`: another worktree of the same repository, which it may not read.
 - `--mask NAME`: a variable copied from the launcher's environment, which the command sees as a placeholder. The sandbox's proxy puts the real value back only in requests to the model API.
 - `--env NAME`: a variable copied from the launcher's environment as it is.
+- `--expect-profile sha256:<hex>`: the profile binding a probe printed. `run` hashes the Seatbelt profile and the configuration it started the sandbox with and runs the command only if the two match.
 
-The command runs in the checkout. `run` exits with the command's own exit code, or with 125 and one line on stderr when the launcher itself fails (a platform other than macOS, a bad option, a run folder it cannot make, or a sandbox that does not start).
+The home the profile denies is the user's, from the user database, never `$HOME`; a `$HOME` that names another folder is refused. The command runs in the checkout, and so does the launcher while the sandbox is up: the runtime derives some write denies from the launcher's working folder (see the design decisions). `run` exits with the command's own exit code, or with 125 and one line on stderr when the launcher itself fails (a platform other than macOS, a `$HOME` other than the user's home, a bad option, a run folder it cannot make, a sandbox that does not start, or a profile other than the one `--expect-profile` names).
 
 Run it from a clone with `node src/cli.ts`, after `npm ci --ignore-scripts`.
 
@@ -58,9 +59,12 @@ Sources: **Plan** is `docs/research/2026-12-19-agent-sandbox-plan.md` and **Reco
 - **TLS termination and no opaque tunnels.** `tlsTerminate` lets the filter see the paths of HTTPS requests and lets the proxy put a masked value back; `refuseOpaqueTunnels` refuses every tunnel the filter cannot see into, SSH among them (Plan, section 4; sandbox-runtime README, "Network Configuration").
 - **The host a request names must be the host it goes to.** `requireHostMatch` answers 421 to a request whose `Host` header, TLS server name or absolute-form authority names another host, before the filter is asked. The filter already judges the real target, but several allowed hosts sit on shared CDNs that may pick the site by `Host`, so an allowed host could front for another site. Added by the owner, 2026-12-19.
 - **Reads outside the home are allowed.** Only the home is denied (with the checkout, the run folder and the tool folders given back); `/usr`, `/System`, `/etc`, `/opt`, `/Library`, `/tmp`, `/private/var/folders` and `/Volumes` can be read. Every program needs the system's folders, and denying `/` and listing what each tool reads is brittle on macOS. The owner accepts this: "denying it is a PITA and if it really is a problem then I'll have to run in a VM anyway" (owner, 2026-12-19).
-- **The model token is masked, and the sandbox reads no Keychain.** The caller reads the token and passes it in the launcher's environment; the command sees a placeholder and the proxy puts the real value back only in requests to `api.anthropic.com`. Tried live: a session logged in this way. "Yes let's use C2" (Recommendation, section 2; Plan, section 1).
+- **The model token is masked, and the sandbox reads no Keychain.** The caller reads the token and passes it in the launcher's environment; the command sees a placeholder and the proxy puts the real value back only in requests to `api.anthropic.com`. Tried live: a session logged in this way. "Yes let's use C2" (Recommendation, section 2; Plan, section 1). CI checks that a confined command cannot read an item of the runner's keychain through the security daemons the generated profile lets it reach.
 - **`.git` readable, not writable.** History stays usable (`git status`, `log`, `diff`, `blame`, `show`), while the command can plant no hook or configuration that Git outside the sandbox would run (Recommendation, section 2).
 - **The command's environment is built, not inherited.** Only variables that cannot hold a secret are kept, so no token the launcher happens to hold reaches the command. `TMPPREFIX` is set because zsh ignores `TMPDIR` for its heredoc files (Plan, section 3).
+- **The home comes from the user database.** A launcher started with another `$HOME` would deny that folder and leave the real home readable, so the home is `os.userInfo().homedir` and a `$HOME` naming another folder is refused (Fable's review of the probe, R11; owner, 2026-12-19). The integration tests, which need a fake home, run the CLI through `test/integration/cli-at-fake-home.ts`, the one entry that takes the home from `$HOME`.
+- **The launcher works from the checkout while the sandbox is up.** The runtime write-denies, in its process's working folder and beneath it, Git hooks and configuration, shell profiles, `.gitconfig`, `.gitmodules`, `.ripgreprc`, `.mcp.json`, `.vscode`, `.idea`, `.claude/commands` and `.claude/agents`. Anchored at the checkout, they cover the command's own tree whoever started the launcher where, and a probe and a run of the same checkout get the same profile (Fable's review of the probe, R12). So a command cannot write those files in its checkout.
+- **A run can be bound to a probe.** The library writes the configuration's paths into the Seatbelt profile, built in memory for each command, so a check on one machine says nothing of another's paths (Fable's review of the probe). The binding is a SHA-256 of that profile text, from `wrapWithSandbox()`, and of the configuration as data; the log tag, the proxy ports and the run folder, which differ between two starts of the same profile, are normalised away. `run --expect-profile` refuses, 125, a sandbox whose binding differs (owner, 2026-12-19).
 - **Exit 125 for the launcher's own failure.** Any other code is the command's own, so a caller can tell a failing command from a sandbox that did not start (Plan, section 3).
 - **macOS only, tested on GitHub's macOS runners.** Linux is out of scope for now (Plan, section 6). `run` refuses another platform with 125 rather than start a sandbox whose profile nobody has checked there.
 
