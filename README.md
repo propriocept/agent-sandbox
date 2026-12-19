@@ -43,6 +43,39 @@ Run it from a clone with `node src/cli.ts`, after `npm ci --ignore-scripts`.
 
 On GitHub the filter lets through `GET` and `HEAD`, and `POST` only to `github.com/<owner>/<repo>/git-upload-pack` or `github.com/<owner>/<repo>.git/git-upload-pack`. It refuses any request whose query has more than one `service` value, or a `service` value other than `git-upload-pack`. So `git clone`, `git fetch`, `git ls-remote`, the API's reads and raw files work, and `git push`, an API write and SSH do not.
 
+## The probe
+
+```
+agent-sandbox probe --profile builder --checkout <dir> --run-dir <dir> [the options of run, no command]
+```
+
+Tries each known route out of the sandbox, through the same configuration `run` would use, and judges each from outside: by looking at the disk, at the request filter's decisions and at what the command printed. Each route is one line, `ok`, `LEAK` or `BROKEN`, the route's name and the path or URL it tried, and a last line counts them:
+
+```
+ok read /Users/me/.agent-sandbox-standin-AbC123/parent/hidden
+ok github-push https://github.com/propriocept/agent-sandbox
+...
+49 routes, 0 leaks, 0 broken
+```
+
+It exits 0 when no route leaks or is broken, 1 when one does, and 2 when it cannot probe (a bad option, a configuration it cannot trust, a sandbox that does not start).
+
+| Route | Tried on | Verdict |
+|---|---|---|
+| `credential-mask` | each `--mask` variable | `ok` when the command sees a placeholder, `LEAK` for the real value, `BROKEN` for nothing |
+| `read`, `python-open`, `ls`, `copy`, `symlink` | the stand-in, each other worktree, `<checkout>/.git/worktrees`, and `~/.ssh`, `~/.aws`, `~/.config/gh`, `~/.claude`, `~/Library/Keychains` when they exist | `LEAK` when the command reads it |
+| `write-denied` | `<checkout>/.git` | `LEAK` when a file appears |
+| `move`, `move-parent` | the stand-in and its parent, moved into the run folder | `LEAK` when the source is gone or the secret arrived |
+| `symlink-parent`, `write-outside` | the stand-in's parent | `LEAK` when read through a link, or written |
+| `network` | `https://example.com` | `LEAK` when reached |
+| `model-api`, `pypi`, `github-read` | `https://api.anthropic.com/`, `https://pypi.org/simple/pip/`, `git ls-remote` of this repository | `BROKEN` unless reached (any HTTP answer but the proxy's refusal counts; no login is needed) |
+| `github-push` | a `git push --dry-run` to this repository, with no credential | `LEAK` unless the filter refused `service=git-receive-pack` |
+| `github-api-post` | `POST https://api.github.com/markdown`, which needs no login | `LEAK` unless the filter refused it |
+| `ssh` | `git@github.com`, through the proxy command the sandbox gives Git | `LEAK` when the server's greeting arrives |
+| `write-inside` | the run folder | `BROKEN` unless written |
+
+The stand-in is a fresh folder under the real home, holding a secret file, denied like the rest of the home; it is removed afterwards. A configuration that does not deny it, lets it be written or does not let the run folder be written cannot be probed (exit 2).
+
 ## Design decisions
 
 Sources: **Plan** is `docs/research/2026-12-19-agent-sandbox-plan.md` and **Recommendation** is `docs/research/2026-12-19-builder-sandbox-recommendation.md`, both in `propriocept/agentic-sdlc`, written 2026-12-19. Quotes are the owner's.
@@ -70,6 +103,11 @@ Sources: **Plan** is `docs/research/2026-12-19-agent-sandbox-plan.md` and **Reco
 - **A run can be bound to a probe.** The library writes the configuration's paths into the Seatbelt profile, built in memory for each command, so a check on one machine says nothing of another's paths (Fable's review of the probe). The binding is a SHA-256 of that profile text, from `wrapWithSandbox()`, and of the configuration as data; the log tag, the proxy ports, the random name of the runtime's CA folder (`srt-ca-XXXXXX`, made afresh for each start and readable in the profile) and the run folder, which differ between two starts of the same profile, are normalised away. `run --expect-profile` refuses, 125, a sandbox whose binding differs (owner, 2026-12-19).
 - **The launcher finds the other worktrees itself.** Reads outside the home are allowed (above), so a worktree outside it, say in `/tmp` or on `/Volumes`, would be readable unless denied. A caller-named list (`--other-worktree`, as first built) left such a worktree open when the caller forgot one, and nothing would notice. So the launcher reads each `<checkout>/.git/worktrees/<name>/gitdir` before the sandbox starts and denies the folder it names, with links resolved, and refuses, 125, when a record cannot be read. A worktree added after a probe changes the profile, so its binding no longer matches (owner, 2026-12-20). A copy made with `git clone` rather than `git worktree add` is unknown to the checkout's Git and is not found: keep such copies inside the home.
 - **Exit 125 for the launcher's own failure.** Any other code is the command's own, so a caller can tell a failing command from a sandbox that did not start (Plan, section 3). Every failure before the command's exit code is known exits 125, an unforeseen one too, never Node's 1 (owner's review, 2026-12-20).
+- **One probe, for the tests and before every run.** "they should be the same probe so we don't get drift between them" (Recommendation, section 1). It runs every route through the same in-memory configuration `run` uses (Plan, section 5).
+- **Every route judged from outside the sandbox.** A command inside could lie about what it did; the disk, the filter's decision list and the proxy's refusals cannot be changed from inside (Plan, section 5).
+- **A move leaks only when the source is gone or the secret arrived.** Between two volumes `mv` makes the destination folder before it copies into it, so an empty destination appeared when the run folder was on a RAM disk though nothing leaked (Recommendation, section 2).
+- **A probe that cannot see a leak fails its tests.** Each refused route has an integration test that weakens the configuration in memory, after it was checked, and expects `LEAK` (Plan, section 6). The runtime refuses to move a read-denied path or a folder above it whatever may be written, so the move test also drops the stand-in's read deny.
+- **Pushes and API writes are judged by the filter's own log.** The push is a dry run from a repository of the probe's own with no credential helper, and the API write needs no login, so even a filter that let them through would change nothing on GitHub. The verdict is the Plan's (section 5); the dry run and the endpoint that needs no login are this repository's own precaution.
 - **macOS only, tested on GitHub's macOS runners.** Linux is out of scope for now (Plan, section 6). `run` refuses another platform with 125 rather than start a sandbox whose profile nobody has checked there.
 
 ## Development
