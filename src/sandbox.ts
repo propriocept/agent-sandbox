@@ -97,6 +97,24 @@ export async function start(config: SandboxRuntimeConfig, runDir: string, checko
   await SandboxManager.initialize(config);
 }
 
+/**
+ * The lines of the violations the runtime records from now on, the proxy's refusals among them,
+ * appended as they are recorded; `stop` ends the recording. The runtime records a refusal before
+ * the proxy answers, so a refused command's lines are there by the time it exits.
+ */
+export function recordViolations(): { lines: string[]; stop: () => void } {
+  const store = SandboxManager.getSandboxViolationStore();
+  const lines: string[] = [];
+  let seen = store.getTotalCount();
+  const stop = store.subscribe((violations) => {
+    const total = store.getTotalCount();
+    const fresh = Math.min(total - seen, violations.length);
+    if (fresh > 0) lines.push(...violations.slice(-fresh).map((violation) => violation.line));
+    seen = total;
+  });
+  return { lines, stop };
+}
+
 /** Stop the runtime, which removes its CA folders, then put back the working folder and variables `start` changed. */
 export async function stop(): Promise<void> {
   try {

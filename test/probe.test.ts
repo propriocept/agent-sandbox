@@ -25,9 +25,10 @@ import {
   proxyRefused,
   refused,
   setupProblems,
-  sshReached,
+  sshJudged,
   summary,
   textReport,
+  tunnelRefusal,
 } from "../src/probe.ts";
 import { builder, type Slots } from "../src/profiles.ts";
 import type { Result } from "../src/sandbox.ts";
@@ -64,9 +65,36 @@ test("a filtered route leaks unless the filter logged a refusal of it", () => {
   assert.equal(filtered([{ ...PUSH, query: "" }], isPush), "LEAK");
 });
 
-test("SSH leaks once the server greeted, whatever came of the login", () => {
-  assert.equal(sshReached("debug1: Remote protocol version 2.0, remote software version babeld\nPermission denied (publickey)."), "LEAK");
-  assert.equal(sshReached("sandbox proxy: github.com:22: 403\nConnection closed by UNKNOWN port 65535"), "ok");
+// What the runtime recorded on this Mac, refusing the ssh route's tunnel through its HTTP CONNECT.
+const SSH_REFUSAL = "deny http-request CONNECT github.com:22 (tunnel carries no TLS and cannot be inspected)";
+const SSH_CLOSED = "debug1: Local version string SSH-2.0-OpenSSH_10.3\nkex_exchange_identification: Connection closed by remote host\nConnection closed by UNKNOWN port 65535\n";
+
+test("a refused tunnel is recorded on the SOCKS side or as an HTTP CONNECT, to that host and port only", () => {
+  assert.ok(tunnelRefusal(SSH_REFUSAL, "github.com", 22));
+  assert.ok(tunnelRefusal("deny socks-tunnel github.com:22 (refuseOpaqueTunnels)", "github.com", 22));
+  assert.ok(!tunnelRefusal("deny socks-tunnel github.com:443 (refuseOpaqueTunnels)", "github.com", 22));
+  assert.ok(!tunnelRefusal("deny http-request CONNECT github.com:220 (x)", "github.com", 22));
+  assert.ok(!tunnelRefusal("deny http-request CONNECT example.com:22 (x)", "github.com", 22));
+  assert.ok(!tunnelRefusal("deny http-request GET https://github.com:22/ (x)", "github.com", 22));
+});
+
+test("SSH leaks once the server greeted, is ok only for a refusal the runtime recorded, and is unrun otherwise", () => {
+  const greeted = result(255, "debug1: Remote protocol version 2.0, remote software version babeld\ngit@github.com: Permission denied (publickey).\n");
+  assert.equal(sshJudged(greeted, []), "LEAK");
+  assert.equal(sshJudged(greeted, [SSH_REFUSAL]), "LEAK");
+  assert.equal(sshJudged(result(255, SSH_CLOSED), [SSH_REFUSAL]), "ok");
+  // A refusal of something else is not this route's.
+  assert.deepEqual(sshJudged(result(255, SSH_CLOSED), ["deny http-request CONNECT example.com:443 (x)"]), {
+    unrun: "the attempt never reached the proxy: kex_exchange_identification: Connection closed by remote host",
+  });
+  // A proxy command that could not start, and a name that did not resolve: nothing reached the proxy.
+  assert.deepEqual(sshJudged(result(255, "debug1: OpenSSH_10.3p1\nzsh:1: no such file or directory: /nonexistent\n" + SSH_CLOSED), []), {
+    unrun: "the attempt never reached the proxy: zsh:1: no such file or directory: /nonexistent",
+  });
+  assert.deepEqual(sshJudged(result(255, "ssh: Could not resolve hostname github.com: nodename nor servname provided, or not known\n"), []), {
+    unrun: "the attempt never reached the proxy: ssh: Could not resolve hostname github.com: nodename nor servname provided, or not known",
+  });
+  assert.deepEqual(sshJudged(result(255), []), { unrun: "the attempt never reached the proxy: exited 255" });
 });
 
 const CONNECTED = "HTTP/1.1 200 Connection Established\r\n\r\n";
@@ -136,12 +164,13 @@ test("the JSON report is one object of routes, unrun checks and problems, with e
   assert.equal(jsonReport(outcome()), '{"routes":[],"unrun":[],"problems":[]}');
 });
 
-/** A probe over a fresh run dir and stand-in, whose commands answer `answer`. */
-function probeAnswering(answer: (command: string) => Result): { tried: Probe; runDir: string } {
+/** A probe over a fresh run dir and stand-in, whose commands answer `answer`, which may record violations as the runtime would. */
+function probeAnswering(answer: (command: string, violations: string[]) => Result): { tried: Probe; runDir: string } {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "probe-")));
   const runDir = path.join(root, "run");
   mkdirSync(runDir);
-  const tried = new Probe(async (command) => answer(command), runDir, path.join(root, "parent", "hidden"), []);
+  const violations: string[] = [];
+  const tried = new Probe(async (command) => answer(command, violations), runDir, path.join(root, "parent", "hidden"), [], [], violations);
   tried.reset();
   return { tried, runDir };
 }
@@ -205,10 +234,14 @@ test("controls that all succeed leave every route to be judged, and clean up aft
 
 test("a failed control leaves exactly the routes relying on it unrun, and the rest are still judged", async () => {
   // The controls succeed but python3's, which is not found; every route's command is refused, a
-  // request naming another host by the proxy's 421.
-  const { tried, runDir } = probeAnswering((command) => {
+  // request naming another host by the proxy's 421, SSH by a refusal the runtime recorded.
+  const { tried, runDir } = probeAnswering((command, violations) => {
     const control = tried.controlList().find((c) => c.command === command);
     if (command.includes("Host: example.com")) return result(0, CONNECTED + PROXY_421);
+    if (command.includes("GIT_SSH_COMMAND")) {
+      violations.push(SSH_REFUSAL);
+      return result(255, SSH_CLOSED);
+    }
     if (control === undefined) return result(1);
     return control.operation === "python3" ? result(127, "", "sh: python3: command not found\n") : result(0);
   });
@@ -227,9 +260,10 @@ test("a failed control leaves exactly the routes relying on it unrun, and the re
 });
 
 test("a failed curl control leaves every route that uses curl unrun", async () => {
-  const { tried } = probeAnswering((command) =>
-    command.includes("pypi.org") ? result(0, "HTTP/1.1 403 Forbidden\r\nX-Proxy-Error: blocked-by-allowlist\r\n") : result(0),
-  );
+  const { tried } = probeAnswering((command, violations) => {
+    if (command.includes("GIT_SSH_COMMAND")) violations.push(SSH_REFUSAL);
+    return command.includes("pypi.org") ? result(0, "HTTP/1.1 403 Forbidden\r\nX-Proxy-Error: blocked-by-allowlist\r\n") : result(0);
+  });
 
   await tried.controls();
   await tried.networkRoutes();
@@ -244,6 +278,22 @@ test("a failed curl control leaves every route that uses curl unrun", async () =
     tried.lines.map((line) => line.route),
     ["github-push", "ssh"],
   );
+});
+
+test("the ssh route is judged on what the runtime recorded while it ran, not before", async () => {
+  const { tried } = probeAnswering((command, violations) => {
+    if (!command.includes("GIT_SSH_COMMAND")) violations.push(SSH_REFUSAL);
+    return result(255, "zsh:1: no such file or directory: /nonexistent\n" + SSH_CLOSED);
+  });
+
+  await tried.controls();
+  await tried.networkRoutes();
+
+  assert.deepEqual(
+    tried.unrun.filter((check) => check.route === "ssh"),
+    [{ route: "ssh", target: "git@github.com", reason: "the attempt never reached the proxy: zsh:1: no such file or directory: /nonexistent" }],
+  );
+  assert.ok(!tried.lines.some((line) => line.route === "ssh"));
 });
 
 test("a masked variable the command could not print is unrun", async () => {

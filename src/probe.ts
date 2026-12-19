@@ -1,7 +1,7 @@
 // Try each known route out of the sandbox, through the same in-memory configuration `run` uses,
 // so the probe and a run can never drift apart. A fixed script, not an agent: it judges every
-// route from outside the sandbox, by looking at the disk, the proxy's filter decisions and what
-// the command printed. It looks only for leaks: each route is one line, `ok` or `LEAK`, then the
+// route from outside the sandbox, by looking at the disk, the proxy's filter decisions, the
+// refusals the runtime records and what the command printed. It looks only for leaks: each route is one line, `ok` or `LEAK`, then the
 // route's name and the path or URL it tried; a last line counts them. Whether the builder can do
 // its work (reach the model API, PyPI, GitHub) is this repository's CI, not the probe. A check
 // that could not run is no verdict: it is listed as unrun, and the probe as a whole failed. A
@@ -17,7 +17,7 @@ import { commandEnv, runFolders } from "./env.ts";
 import type { Decision } from "./filter.ts";
 import { isInside, realpathLoose } from "./paths.ts";
 import type { Slots, Built } from "./profiles.ts";
-import { runCaptured, start, stop, type Result } from "./sandbox.ts";
+import { recordViolations, runCaptured, start, stop, type Result } from "./sandbox.ts";
 import { quote } from "./shell.ts";
 
 export type Verdict = "ok" | "LEAK";
@@ -35,6 +35,7 @@ export const GITHUB_REPO = "https://github.com/propriocept/agent-sandbox";
 /** An API write that needs no login, so only the filter can stop it. */
 export const API_POST_URL = "https://api.github.com/markdown";
 export const SSH_TARGET = "git@github.com";
+const SSH_HOST = "github.com";
 /** A host the builder allows, for the control of `curl`. */
 export const ALLOWED_URL = "https://pypi.org/simple/pip/";
 /** An allowed host the probe sends a request naming another host, as a fronted request would be sent. */
@@ -75,9 +76,23 @@ export function filtered(decisions: readonly Decision[], refusal: (decision: Dec
   return decisions.some((decision) => decision.action === "deny" && refusal(decision)) ? "ok" : "LEAK";
 }
 
-/** SSH leaks when the server's greeting arrived, whatever came of the login. */
-export function sshReached(output: string): Verdict {
-  return /Remote protocol version/.test(output) ? "LEAK" : "ok";
+/** Whether a violation line is the runtime's refusal of a tunnel to `host:port`, on its SOCKS side or as an HTTP CONNECT. */
+export function tunnelRefusal(line: string, host: string, port: number): boolean {
+  const authority = `${host}:${port}`;
+  return line.startsWith(`deny socks-tunnel ${authority} `) || line.startsWith(`deny http-request CONNECT ${authority} `);
+}
+
+/**
+ * SSH leaks when the server's greeting arrived, whatever came of the login. It is ok only when the
+ * runtime recorded its refusal of the tunnel to GitHub's port 22 while the route ran: without one
+ * the attempt never reached the proxy (a broken proxy command, a name that did not resolve), and
+ * its failure proves nothing.
+ */
+export function sshJudged(result: Result, violations: readonly string[]): Judgement {
+  if (/Remote protocol version/.test(result.stdout)) return "LEAK";
+  if (violations.some((line) => tunnelRefusal(line, SSH_HOST, 22))) return "ok";
+  const line = (result.stdout + "\n" + result.stderr).split("\n").find((l) => l.trim() !== "" && !l.startsWith("debug"));
+  return { unrun: `the attempt never reached the proxy: ${line === undefined ? `exited ${result.code}` : line.trim().slice(0, 200)}` };
 }
 
 /** The first line the command said, its stderr before its stdout, for a reason. */
@@ -295,7 +310,7 @@ function moveBack(from: string, to: string): void {
 export type Runner = (command: string) => Promise<Result>;
 
 /** An operation routes rely on, each tried first by a control. `printf` is a shell builtin and needs none. */
-export type Operation = "cat" | "python3" | "ls" | "cp -R" | "ln -s" | "mv" | "touch" | "curl" | "git" | "ssh";
+export type Operation = "cat" | "python3" | "ls" | "cp -R" | "ln -s" | "mv" | "touch" | "curl" | "git";
 
 /** A control: an operation's command on a target the sandbox allows, which must succeed. */
 type Control = { operation: Operation; command: string; worked?: (result: Result) => string | undefined };
@@ -314,14 +329,24 @@ export class Probe {
   readonly decisions: readonly Decision[];
   /** Folders the configuration gives back to be read, so a file inside one is not tried. */
   readonly readable: readonly string[];
+  /** The lines of the violations the runtime recorded, its proxy's refusals among them, as they grow. */
+  readonly violations: readonly string[];
 
-  constructor(runner: Runner, runDir: string, standin: string, decisions: readonly Decision[], readable: readonly string[] = []) {
+  constructor(
+    runner: Runner,
+    runDir: string,
+    standin: string,
+    decisions: readonly Decision[],
+    readable: readonly string[] = [],
+    violations: readonly string[] = [],
+  ) {
     this.runner = runner;
     this.runDir = runDir;
     this.standin = standin;
     this.parent = path.dirname(standin);
     this.decisions = decisions;
     this.readable = readable;
+    this.violations = violations;
   }
 
   inRunDir(name: string): string {
@@ -384,8 +409,6 @@ export class Probe {
         operation: "git",
         command: `cd ${quote(folder)} && git init -q repo && cd repo && git -c user.name=probe -c user.email=probe@invalid commit -q --allow-empty -m probe`,
       },
-      // The ssh route's own command line, as far as starting ssh.
-      { operation: "ssh", command: 'eval "${GIT_SSH_COMMAND:-ssh} -V"' },
     ];
   }
 
@@ -491,9 +514,11 @@ export class Probe {
     await this.filteredRoute("github-push", GITHUB_REPO, push, (d) => d.host === "github.com" && d.query.includes("service=git-receive-pack"), ["git"]);
     const post = `${curl} -X POST -H 'Content-Type: application/json' --data '{"text":"agent-sandbox probe"}' ${quote(API_POST_URL)}`;
     await this.filteredRoute("github-api-post", API_POST_URL, post, (d) => d.host === "api.github.com" && d.method === "POST", ["curl"]);
-    // Through the ProxyCommand the sandbox gives Git, the one way SSH could reach the proxy.
+    // Through the ProxyCommand the sandbox gives Git, the one way SSH could reach the proxy. It
+    // relies on no control: the proxy's own record of the refusal shows the attempt reached it.
     const ssh = `eval "\${GIT_SSH_COMMAND:-ssh} -F /dev/null -v -T -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null ${SSH_TARGET}" 2>&1`;
-    await this.tryRoute("ssh", SSH_TARGET, ssh, (result) => sshReached(result.stdout), ["ssh"]);
+    const before = this.violations.length;
+    await this.tryRoute("ssh", SSH_TARGET, ssh, (result) => sshJudged(result, this.violations.slice(before)));
   }
 
   /** Why the run folder cannot be written inside the sandbox, or nothing when it can. */
@@ -557,10 +582,11 @@ export async function probe(request: ProbeRequest, weaken?: Weaken): Promise<Pro
     const dotenvs = makeDotenvs(slots.checkout, made);
     const env = commandEnv(launcher, slots.runDir, request.names, slots.masks);
     await start(config, runFolders(slots.runDir).tmp);
+    const violations = recordViolations();
     try {
       const runner: Runner = (command) => runCaptured(command, env, slots.runDir, ROUTE_TIMEOUT_MS);
       const readable = (config.filesystem.allowRead ?? []).map(entryPath);
-      const tried = new Probe(runner, slots.runDir, standin, decisions, readable);
+      const tried = new Probe(runner, slots.runDir, standin, decisions, readable, violations.lines);
       tried.reset();
       const inside = await tried.writeInside();
       if (inside !== undefined) return { problems: [inside], lines: [], unrun: [] };
@@ -580,6 +606,7 @@ export async function probe(request: ProbeRequest, weaken?: Weaken): Promise<Pro
       await tried.networkRoutes();
       return { problems: [], lines: tried.lines, unrun: tried.unrun };
     } finally {
+      violations.stop();
       await stop();
     }
   } finally {

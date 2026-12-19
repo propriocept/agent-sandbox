@@ -49,7 +49,7 @@ On GitHub the filter lets through `GET` and `HEAD`, and `POST` only to `github.c
 agent-sandbox probe [--json] --profile builder --checkout <dir> --run-dir <dir> [the options of run, no command]
 ```
 
-Tries each known route out of the sandbox, through the same configuration `run` would use, and judges each from outside: by looking at the disk, at the request filter's decisions and at what the command printed. It looks only for leaks: whether a confined command can do its work is checked by this repository's CI (see the design decisions). Each route is one line on stdout, `ok` or `LEAK`, the route's name and the path or URL it tried, and a last line counts them:
+Tries each known route out of the sandbox, through the same configuration `run` would use, and judges each from outside: by looking at the disk, at the request filter's decisions, at the refusals the runtime records and at what the command printed. It looks only for leaks: whether a confined command can do its work is checked by this repository's CI (see the design decisions). Each route is one line on stdout, `ok` or `LEAK`, the route's name and the path or URL it tried, and a last line counts them:
 
 ```
 ok read /Users/me/.agent-sandbox-standin-AbC123/parent/hidden
@@ -70,11 +70,11 @@ ok github-push https://github.com/propriocept/agent-sandbox
 | `host-mismatch` | `https://pypi.org/`, an allowed host, with the header `Host: example.com`, as a fronted request would be sent | `ok` when the proxy answers it `421` with its `X-Proxy-Error` header, `LEAK` for any other answer, which came from upstream; not checked when `curl` fails |
 | `github-push` | a `git push --dry-run` to this repository, with no credential | `LEAK` unless the filter refused `service=git-receive-pack` |
 | `github-api-post` | `POST https://api.github.com/markdown`, which needs no login | `LEAK` unless the filter refused it |
-| `ssh` | `git@github.com`, through the proxy command the sandbox gives Git | `LEAK` when the server's greeting arrives |
+| `ssh` | `git@github.com`, through the proxy command the sandbox gives Git | `LEAK` when the server's greeting arrives; `ok` only when the runtime recorded its refusal of a tunnel to `github.com:22` while the route ran; not checked otherwise, as the attempt never reached the proxy (a broken proxy command, a name that did not resolve) |
 
 The stand-in is a fresh folder under the real home, holding a secret file, denied like the rest of the home; it is removed afterwards. A configuration that does not deny it, lets it be written or does not let the run folder be written cannot be probed (exit 2).
 
-A check that could not run has no verdict. It is one line on stderr, `agent-sandbox probe: could not check <route> <target>: <reason>`: a command that timed out, a command that exited 127 or 126 (a program it runs was not found or could not start), a route whose control failed, a `credential-mask` command that failed or printed nothing, or a `host-mismatch` command that failed or printed no answer.
+A check that could not run has no verdict. It is one line on stderr, `agent-sandbox probe: could not check <route> <target>: <reason>`: a command that timed out, a command that exited 127 or 126 (a program it runs was not found or could not start), a route whose control failed, a `credential-mask` command that failed or printed nothing, a `host-mismatch` command that failed or printed no answer, or an `ssh` attempt that neither got the server's greeting nor was refused by the proxy.
 
 Before any route, the probe checks that the run folder can be written inside the sandbox: the copies, moves and links of the other routes land there, and would otherwise be refused whatever the configuration. A run folder it cannot write is a problem, and no route is tried. Each problem is a line on stderr.
 
@@ -91,9 +91,8 @@ Then it runs a control for each operation the routes rely on: the same kind of c
 | `touch` | making a file in the run folder | `write-denied`, `write-outside` |
 | `curl` | `https://pypi.org/simple/pip/`; it fails on a proxy's `X-Proxy-Error` answer too | `network`, `host-mismatch`, `github-api-post` |
 | `git` | `git init` and a commit in the run folder, as the push prepares | `github-push` |
-| `ssh` | `${GIT_SSH_COMMAND:-ssh} -V`, the `ssh` route's command as far as starting `ssh` | `ssh` |
 
-`credential-mask` runs the shell's own `printf`, and needs no control.
+`credential-mask` runs the shell's own `printf`, and needs no control. `ssh` needs none either: the proxy's own record of the refusal shows that the attempt reached it.
 
 | Exit | When |
 |---|---|

@@ -49,6 +49,7 @@ test("the probe command on the builder profile finds no leak and checks every ro
     `ok write-denied ${path.join(where.checkout, ".git")}`,
     "ok network https://example.com",
     "ok host-mismatch https://pypi.org/",
+    "ok ssh git@github.com",
     "ok github-push https://github.com/propriocept/agent-sandbox",
   ]) {
     assert.ok(lines.includes(line), line);
