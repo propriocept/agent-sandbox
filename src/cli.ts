@@ -2,12 +2,18 @@
 // agent-sandbox run --profile <name> --checkout <dir> --run-dir <dir>
 //     [--tool-dir <dir>]... [--mask <NAME>]... [--env <NAME>]...
 //     [--expect-profile <sha256:...>] -- <command...>
-// agent-sandbox probe <the same options, no command>
+// agent-sandbox probe [--json] --profile <name> --checkout <dir>
+//     [--tool-dir <dir>]... [--other-worktree <dir>]... [--mask <NAME>]... [--env <NAME>]...
 //
 // `run` exits with the command's own code, or 125 with one line on stderr when the launcher
 // itself fails: a platform other than macOS, a $HOME other than the user's home, a bad option, a
 // run folder it cannot make, a sandbox that does not start, a profile other than the one
 // `--expect-profile` names, or anything else that goes wrong before the command's code is known.
+// `probe` prints one line per route, a count and the profile binding, or with `--json` one JSON
+// object, and exits 2 when it or any of its checks could not run (a platform other than macOS, a
+// $HOME other than the user's home, a bad option, a home deny or a fixture it cannot trust, a
+// sandbox that does not start, a throwaway folder it cannot write, a check that timed out, a
+// signal), else 1 when a route leaks, else 0.
 
 import { mkdirSync, realpathSync } from "node:fs";
 import { parseArgs } from "node:util";
@@ -16,7 +22,7 @@ import { commandEnv, envProblems, runFolders } from "./env.ts";
 import { homeProblem, userHome } from "./home.ts";
 import { platformProblem } from "./platform.ts";
 import { PROFILES, slotProblems, type Built, type Slots } from "./profiles.ts";
-import { jsonReport, probe, PROBE_CANNOT, probeExit, textReport, type ProbeOutcome } from "./probe.ts";
+import { jsonReport, probe, PROBE_CANNOT, probeExit, textReport, type ProbeOutcome, type ProbeRequest, type ProbeSlots } from "./probe.ts";
 import { runInherited, start, stop } from "./sandbox.ts";
 import { quoteAll } from "./shell.ts";
 import { otherWorktrees, WorktreeError } from "./worktrees.ts";
@@ -69,6 +75,28 @@ export function launcherHome(launcher: Readonly<Record<string, string | undefine
 
 /** The request `args` make for a user whose home is `home`, with every problem of it raised as a `UsageError`. */
 export function parseRequest(args: string[], launcher: Readonly<Record<string, string | undefined>>, home: string): Request {
+  const request = readRequest(args, launcher, home, "run");
+  const { runDir } = request.slots;
+  if (runDir === undefined) throw new UsageError("--run-dir is required");
+  return { ...request, slots: { ...request.slots, runDir } };
+}
+
+/**
+ * The probe's request `args` make: a run's options, but no `--run-dir` (the probe makes a run
+ * folder of its own in the checkout), no `--expect-profile` and no command.
+ */
+export function parseProbeRequest(args: string[], launcher: Readonly<Record<string, string | undefined>>, home: string): ProbeRequest {
+  const { profile, slots, names, command } = readRequest(args, launcher, home, "probe");
+  if (command.length > 0) throw new UsageError("probe takes no command");
+  return { profile, slots, names };
+}
+
+function readRequest(
+  args: string[],
+  launcher: Readonly<Record<string, string | undefined>>,
+  home: string,
+  verb: "run" | "probe",
+): Omit<Request, "slots"> & { slots: ProbeSlots & { runDir?: string } } {
   let parsed;
   try {
     parsed = parseArgs({ args, options: SLOT_OPTIONS, allowPositionals: true, strict: true });
@@ -81,11 +109,13 @@ export function parseRequest(args: string[], launcher: Readonly<Record<string, s
   const profile = PROFILES[name];
   if (profile === undefined) throw new UsageError(`no profile ${name}; there is ${Object.keys(PROFILES).join(", ")}`);
   if (values.checkout === undefined) throw new UsageError("--checkout is required");
-  if (values["run-dir"] === undefined) throw new UsageError("--run-dir is required");
-  const slots: Slots = {
+  if (verb === "run" && values["run-dir"] === undefined) throw new UsageError("--run-dir is required");
+  if (verb === "probe" && values["run-dir"] !== undefined) throw new UsageError("probe takes no --run-dir: it makes a run folder of its own in the checkout");
+  if (verb === "probe" && values["expect-profile"] !== undefined) throw new UsageError("probe takes no --expect-profile");
+  const slots: ProbeSlots & { runDir?: string } = {
     home,
     checkout: resolved(values.checkout, "--checkout"),
-    runDir: resolved(values["run-dir"], "--run-dir"),
+    ...(values["run-dir"] === undefined ? {} : { runDir: resolved(values["run-dir"], "--run-dir") }),
     toolDirs: (values["tool-dir"] ?? []).map((dir) => resolved(dir, "--tool-dir")),
     otherWorktrees: [],
     masks: values.mask ?? [],
@@ -197,14 +227,15 @@ async function stopQuietly(): Promise<void> {
   }
 }
 
-async function probeCommand(args: string[]): Promise<number> {
+async function probeCommand(args: string[], home: () => string): Promise<number> {
   const { present: json, rest } = takeFlag(args, "--json");
-  let request: Request;
+  let request: ProbeRequest;
   try {
-    request = parseRequest(rest, process.env);
-    if (request.command.length > 0) throw new UsageError("probe takes no command");
+    const problem = platformProblem(process.platform);
+    if (problem !== undefined) throw new LauncherError(problem);
+    request = parseProbeRequest(rest, process.env, home());
   } catch (error) {
-    if (!(error instanceof UsageError)) throw error;
+    if (!(error instanceof LauncherError)) throw error;
     console.error(`agent-sandbox probe: ${error.message}`);
     return PROBE_CANNOT;
   }
@@ -227,7 +258,7 @@ async function probeCommand(args: string[]): Promise<number> {
 
 const USAGE = [
   "usage: agent-sandbox run --profile <name> --checkout <dir> --run-dir <dir> [options] -- <command...>",
-  "       agent-sandbox probe [--json] --profile <name> --checkout <dir> --run-dir <dir> [options]",
+  "       agent-sandbox probe [--json] --profile <name> --checkout <dir> [options]",
 ].join("\n");
 
 /**
@@ -237,7 +268,7 @@ const USAGE = [
 export async function main(argv: string[], home: () => string = () => launcherHome(process.env)): Promise<number> {
   const [verb, ...rest] = argv;
   if (verb === "run") return run(rest, home);
-  if (verb === "probe") return probeCommand(rest);
+  if (verb === "probe") return probeCommand(rest, home);
   console.error(USAGE);
   return LAUNCHER_FAILED;
 }

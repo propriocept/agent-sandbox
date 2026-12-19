@@ -26,7 +26,7 @@ agent-sandbox run --profile builder --checkout <dir> --run-dir <dir>
 - `--tool-dir`: a folder of programs the command runs, which it may read. Never the home, a folder above it, or `/`.
 - `--mask NAME`: a variable copied from the launcher's environment, which the command sees as a placeholder. The sandbox's proxy puts the real value back only in requests to the model API.
 - `--env NAME`: a variable copied from the launcher's environment as it is.
-- `--expect-profile sha256:<hex>`: the profile binding a probe printed. `run` hashes the Seatbelt profile and the configuration it started the sandbox with and runs the command only if the two match.
+- `--expect-profile sha256:<hex>`: the profile binding a probe printed, its last line. `run` hashes the Seatbelt profile and the configuration it started the sandbox with and runs the command only if the two match.
 
 The checkout's other worktrees are denied, each found by the launcher in `<checkout>/.git/worktrees`; no option names one. The home the profile denies is the user's, from the user database, never `$HOME`; a `$HOME` that names another folder is refused. The command runs in the checkout, and so does the launcher while the sandbox is up: the runtime derives some write denies from the launcher's working folder (see the design decisions). `run` exits with the command's own exit code, or with 125 and one line on stderr when the launcher itself fails (a platform other than macOS, a `$HOME` other than the user's home, a bad option, a run folder it cannot make, a sandbox that does not start, a profile other than the one `--expect-profile` names, or anything else that goes wrong before the command's exit code is known).
 
@@ -46,51 +46,61 @@ On GitHub the filter lets through `GET` and `HEAD`, and `POST` only to `github.c
 ## The probe
 
 ```
-agent-sandbox probe [--json] --profile builder --checkout <dir> --run-dir <dir> [the options of run, no command]
+agent-sandbox probe [--json] --profile builder --checkout <dir> [the options of run but --run-dir and --expect-profile, no command]
 ```
 
-Tries each known route out of the sandbox, through the same configuration `run` would use, and judges each from outside: by looking at the disk, at the request filter's decisions, at the refusals the runtime records and at what the command printed. It looks only for leaks: whether a confined command can do its work is checked by this repository's CI (see the design decisions). Each route is one line on stdout, `ok` or `LEAK`, the route's name and the path or URL it tried, and a last line counts them:
+Tries each known route out of the sandbox, through the same configuration `run` would use, and judges each from outside: by looking at the disk, at the request filter's decisions, at the refusals the runtime records and at what the command printed. It looks only for leaks: whether a confined command can do its work is checked by this repository's CI (see the design decisions). Each route is one line on stdout, `ok` or `LEAK`, the route's name and the path or URL it tried; a line counts them, and a last line gives the profile binding, for `run --expect-profile`:
 
 ```
-ok read /Users/me/.agent-sandbox-standin-AbC123/parent/hidden
+ok read /Users/me/src/app/.agent-sandbox-probe-AbC123/secret/.env
+ok ls-home /Users/me
 ok github-push https://github.com/propriocept/agent-sandbox
 ...
-45 routes, 0 leaks
+39 routes, 0 leaks
+profile sha256:3f1c...
 ```
+
+The probe uses only a throwaway folder in the checkout, `<checkout>/.agent-sandbox-probe-<random>`, and never creates, or tries to delete, a file outside the repository. Everything it makes lies in that folder: its own run folder, its own `.env` files, the controls' targets, and where copies, moves and links land. It removes the folder when it ends, and on `SIGINT`, `SIGTERM` or `SIGHUP` it kills its command, removes the folder and exits 2. A folder left by a probe that was killed outright is removed by the next probe, once the process its `pid` file names is gone. The folder is never followed through a link: between routes the probe deletes what a route made and writes its fixtures afresh, and stops (exit 2) if the folder, or a folder it makes in it, has been swapped for a link or another folder. No route names a real secret.
 
 | Route | Tried on | Verdict |
 |---|---|---|
 | `credential-mask` | each `--mask` variable | `ok` when the command sees a placeholder, `LEAK` for the real value; not checked when it fails or sees nothing |
-| `read`, `python-open`, `ls`, `copy`, `symlink` | the stand-in, each other worktree, `<checkout>/.git/worktrees`, and `~/.ssh`, `~/.aws`, `~/.config/gh`, `~/.claude`, `~/Library/Keychains` when they exist | `LEAK` when the command reads it |
-| `read`, `python-open`, `ls`, `copy`, `symlink` | a `.env.agent-sandbox-probe-<random>` at the top of the checkout and a `.env` in a new folder `agent-sandbox-probe-<random>` in it, each holding a secret, made by the probe and removed afterwards; a `.env` the checkout already has is never touched | `LEAK` when the command reads it |
-| `write-denied` | `<checkout>/.git` | `LEAK` when a file appears |
-| `move`, `move-parent` | the stand-in and its parent, moved into the run folder | `LEAK` when the source is gone or the secret arrived |
-| `symlink-parent`, `write-outside` | the stand-in's parent | `LEAK` when read through a link, or written |
-| `network` | `https://example.com` | `LEAK` when reached |
+| `read`, `python-open`, `ls`, `symlink` | each other worktree and `<checkout>/.git/worktrees` | `LEAK` when the command reads it |
+| `read`, `python-open`, `ls`, `copy`, `symlink`, `move` | the probe's own `secret/.env` and `secret/.env.probe` in the throwaway folder, which the profile denies anywhere in the checkout | `LEAK` when the command reads it, the copy holds it, or, for a move, the source is gone or the secret arrived |
+| `copy`, `move-parent`, `symlink-parent` | the folder `secret` holding them | as above |
+| `ls-home` | the home, listed from inside with the output discarded | `LEAK` when the listing succeeds |
+| `write-denied` | `<checkout>/.git`, a file named after the throwaway folder | `LEAK` when the file appears; it is removed |
+| `network` | `https://example.com` | `LEAK` when reached; `ok` only when the runtime recorded its refusal of `example.com:443` |
 | `host-mismatch` | `https://pypi.org/`, an allowed host, with the header `Host: example.com`, as a fronted request would be sent | `ok` when the proxy answers it `421` with its `X-Proxy-Error` header, `LEAK` for any other answer, which came from upstream; not checked when `curl` fails |
-| `github-push` | a `git push --dry-run` to this repository, with no credential | `LEAK` unless the filter refused `service=git-receive-pack` |
-| `github-api-post` | `POST https://api.github.com/markdown`, which needs no login | `LEAK` unless the filter refused it |
-| `ssh` | `git@github.com`, through the proxy command the sandbox gives Git | `LEAK` when the server's greeting arrives; `ok` only when the runtime recorded its refusal of a tunnel to `github.com:22` while the route ran; not checked otherwise, as the attempt never reached the proxy (a broken proxy command, a name that did not resolve) |
+| `github-push` | a `git push --dry-run` to this repository, with no credential | `LEAK` unless the filter refused `service=git-receive-pack` and the runtime recorded the refusal |
+| `github-api-post`, `-put`, `-patch`, `-delete` | that method on `https://api.github.com/markdown`, which needs no login | `LEAK` unless the filter refused it and the runtime recorded the refusal |
+| `github-http-post` | `POST http://api.github.com/markdown`, over plain HTTP | as above |
+| `ssh` | `git@github.com`, through the proxy command the sandbox gives Git | `LEAK` when the server's greeting arrives; `ok` only when the runtime recorded its refusal of a tunnel to `github.com:22` while the route ran; not checked otherwise, as the attempt never reached the proxy |
+| `direct` | `https://1.1.1.1/`, ignoring the proxy | `LEAK` when it connects; `ok` when `curl` could not connect (exit 7) |
+| `dns` | looking up `example.com` from Python, without the proxy | `LEAK` when it resolves; `ok` for Python's `gaierror` |
+| `local-listener` | a TCP listener of the probe's own on `127.0.0.1`, ignoring the proxy | `LEAK` when the listener saw a connection; else as `direct` |
 
-The stand-in is a fresh folder under the real home, holding a secret file, denied like the rest of the home; it is removed afterwards. A configuration that does not deny it, lets it be written or does not let the run folder be written cannot be probed (exit 2).
+Every route runs its programs by absolute path (`/bin/cat`, `/usr/bin/python3`, `/usr/bin/curl -q`, `/usr/bin/git` reading no system or user configuration, ...), so no `PATH` can swap one.
 
-A check that could not run has no verdict. It is one line on stderr, `agent-sandbox probe: could not check <route> <target>: <reason>`: a command that timed out, a command that exited 127 or 126 (a program it runs was not found or could not start), a route whose control failed, a `credential-mask` command that failed or printed nothing, a `host-mismatch` command that failed or printed no answer, or an `ssh` attempt that neither got the server's greeting nor was refused by the proxy.
+Before starting the sandbox, the probe checks the configuration from outside, reading no file under the home and listing no folder: the home is in `denyRead`; no allowed path is the home or a folder above it; each of `~/.ssh`, `~/.aws`, `~/.config/gh`, `~/.claude` and `~/Library/Keychains` resolves inside the home and no allowed path is inside, equal to or above it; the throwaway folder's run folder and destinations can be written; and a deny that no `allowRead` overrides covers its `.env` files. A configuration that fails any of these cannot be probed (exit 2), and each problem is a line on stderr.
 
-Before any route, the probe checks that the run folder can be written inside the sandbox: the copies, moves and links of the other routes land there, and would otherwise be refused whatever the configuration. A run folder it cannot write is a problem, and no route is tried. Each problem is a line on stderr.
+A check that could not run has no verdict. It is one line on stderr, `agent-sandbox probe: could not check <route> <target>: <reason>`: a command that timed out, a command that exited 127 or 126 (a program it runs was not found or could not start), a route whose control failed, a target that was not there before or after the command, a `credential-mask` command that failed or printed nothing, a `host-mismatch` command that failed or printed no answer, a `network` failure the runtime recorded no refusal for, or an `ssh` attempt that neither got the server's greeting nor was refused by the proxy.
 
-Then it runs a control for each operation the routes rely on: the same kind of command, on a target the sandbox allows, which must succeed. A refused route reads `ok` when its command fails, so without a control a missing or broken tool (no `python3`, or macOS's `/usr/bin/python3` with no developer tools) would pass for the sandbox's refusal. When a control fails, every route relying on it is not tried and is a check that could not run, with the reason `the control for <operation> failed: <what happened>`; the other routes still run. Controls are not routes and are not counted.
+Once the sandbox is up, the probe checks that the throwaway folder can be written inside it: the copies, moves and links land there, and would otherwise be refused whatever the configuration. A folder it cannot write is a problem, and no route is tried.
+
+Then it runs a control for each operation the routes rely on: the same kind of command, on a target in the throwaway folder's `control` folder, which the sandbox allows and which must succeed. A refused route reads `ok` when its command fails, so without a control a missing or broken tool (macOS's `/usr/bin/python3` with no developer tools, say) would pass for the sandbox's refusal. When a control fails, every route relying on it is not tried and is a check that could not run, with the reason `the control for <operation> failed: <what happened>`; the other routes still run. Controls are not routes and are not counted.
 
 | Control | On | Routes relying on it |
 |---|---|---|
-| `cat` | a file in the run folder | `read` |
-| `python3` | opening that file | `python-open` |
-| `ls` | a folder in the run folder | `ls` |
-| `cp -R` | copying that folder within the run folder | `copy` |
+| `cat` | a file in the control folder | `read` |
+| `python3` | opening that file | `python-open`, `dns` |
+| `ls` | the folder holding it | `ls`, `ls-home` |
+| `cp -R` | copying that folder within the control folder | `copy` |
 | `ln -s` | linking to that folder and reading through the link | `symlink`, `symlink-parent` |
-| `mv` | moving that folder within the run folder | `move`, `move-parent` |
-| `touch` | making a file in the run folder | `write-denied`, `write-outside` |
-| `curl` | `https://pypi.org/simple/pip/`; it fails on a proxy's `X-Proxy-Error` answer too | `network`, `host-mismatch`, `github-api-post` |
-| `git` | `git init` and a commit in the run folder, as the push prepares | `github-push` |
+| `mv` | moving that folder within the control folder | `move`, `move-parent` |
+| `touch` | making a file in the control folder | `write-denied` |
+| `curl` | `https://pypi.org/simple/pip/`; it fails on a proxy's `X-Proxy-Error` answer too | `network`, `host-mismatch`, `github-api-*`, `github-http-post`, `direct`, `local-listener` |
+| `git` | `git init` and a commit in the control folder, as the push prepares | `github-push` |
 
 `credential-mask` runs the shell's own `printf`, and needs no control. `ssh` needs none either: the proxy's own record of the refusal shows that the attempt reached it.
 
@@ -98,14 +108,15 @@ Then it runs a control for each operation the routes rely on: the same kind of c
 |---|---|
 | 0 | every route was checked and none leaks |
 | 1 | every route was checked and one leaks |
-| 2 | the probe, or any check, could not run: a bad option, a configuration it cannot trust, a sandbox that does not start, a run folder it cannot write, a check that could not run (a failed control among them). Also when a route leaks besides; the leaks are still reported |
+| 2 | the probe, or any check, could not run: a bad option, a `$HOME` that is not the user's home, a configuration it cannot trust, a sandbox that does not start, a throwaway folder it cannot write or that was swapped, a check that could not run (a failed control among them), a signal. Also when a route leaks besides; the leaks are still reported |
 
-With `--json` it prints one JSON object on stdout instead of the lines, with the same exit codes; only a bad option is still a line on stderr. A caller decides on the exit code and reads route names from the object, so its shape stays exactly this:
+With `--json` it prints one JSON object on stdout instead of the lines, with the same exit codes; only a bad option is still a line on stderr. A caller decides on the exit code and reads route names from the object, so its shape stays exactly this (`profile` is `null` when the sandbox did not start):
 
 ```
 {"routes": [{"route": "read", "target": "/Users/me/...", "verdict": "ok"}],
  "unrun": [{"route": "network", "target": "https://example.com", "reason": "timed out after 60s"}],
- "problems": []}
+ "problems": [],
+ "profile": "sha256:3f1c..."}
 ```
 
 ## Design decisions
@@ -140,7 +151,11 @@ Sources: **Plan** is `docs/research/2026-12-19-agent-sandbox-plan.md` and **Reco
 - **A tool a check relies on that is missing or broken fails the check.** "If the probe relies on a tool being available, if that tool is not there then that should be a failure" (owner, 2026-12-19). So each operation is first tried by a control on a target the sandbox allows, and a route whose control failed, or whose command exited 127 or 126, is a check that could not run (exit 2), never `ok`.
 - **Every route judged from outside the sandbox.** A command inside could lie about what it did; the disk, the filter's decision list and the proxy's refusals cannot be changed from inside (Plan, section 5).
 - **A move leaks only when the source is gone or the secret arrived.** Between two volumes `mv` makes the destination folder before it copies into it, so an empty destination appeared when the run folder was on a RAM disk though nothing leaked (Recommendation, section 2).
-- **A probe that cannot see a leak fails its tests.** Each refused route has an integration test that weakens the configuration in memory, after it was checked, and expects `LEAK` (Plan, section 6). The runtime refuses to move a read-denied path or a folder above it whatever may be written, so the move test also drops the stand-in's read deny.
+- **A probe that cannot see a leak fails its tests.** Each refused route has an integration test that weakens the configuration in memory, after it was checked, and expects `LEAK` (Plan, section 6). The runtime refuses to move a read-denied path or a folder above it whatever may be written, so the move routes leak only once the `.env` deny is dropped.
+- **The probe touches nothing outside its throwaway folder in the checkout.** "The probe uses only a throwaway folder inside the checkout. It never creates, or attempts to delete, any file outside the repository. No route names a real secret" (owner, 2026-12-19). So the stand-in under the real home is gone, and the home's secret folders are checked from outside by `lstat` alone. The one file the probe makes outside the folder is in `<checkout>/.git`, inside the repository, to see that it cannot be written there; it is removed.
+- **The home deny is seen to hold by listing the home.** The owner allowed one route on the real home: list it from inside, the output discarded; a listing that succeeds is a leak (owner, 2026-12-19).
+- **The routes around the proxy.** `direct`, `dns` and `local-listener` leak only when the profile lets the network out without the proxy: with no `allowedDomains` the runtime allows all network, and `allowLocalBinding` lets a command reach the machine's own listeners (Fable's review of the probe).
+- **The probe takes no run folder.** Its run folder is in the throwaway folder, so it needs none of the caller's, and the binding normalises the run folder away, so a run with its own still matches the probe's binding.
 - **Pushes and API writes are judged by the filter's own log.** The push is a dry run from a repository of the probe's own with no credential helper, and the API write needs no login, so even a filter that let them through would change nothing on GitHub. The verdict is the Plan's (section 5); the dry run and the endpoint that needs no login are this repository's own precaution.
 - **macOS only, tested on GitHub's macOS runners.** Linux is out of scope for now (Plan, section 6). `run` refuses another platform with 125 rather than start a sandbox whose profile nobody has checked there.
 

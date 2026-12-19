@@ -94,11 +94,11 @@ export function isFolder(file: string): boolean {
 }
 
 /** Why these slots cannot be used; empty when they can. */
-export function slotProblems(slots: Slots): string[] {
+export function slotProblems(slots: Omit<Slots, "runDir"> & { runDir?: string }): string[] {
   const problems: string[] = [];
   const named: Array<[string, string]> = [
     ["--checkout", slots.checkout],
-    ["--run-dir", slots.runDir],
+    ...(slots.runDir === undefined ? [] : [["--run-dir", slots.runDir] as [string, string]]),
     ...slots.toolDirs.map((dir): [string, string] => ["--tool-dir", dir]),
   ];
   for (const [option, folder] of named) {

@@ -146,6 +146,21 @@ export async function runInherited(command: string, env: Record<string, string>,
   });
 }
 
+/** The process groups of the captured commands still running, which `killRunning` ends. */
+const running = new Set<number>();
+
+/** Kill every captured command still running, with its children: for a probe stopped by a signal. */
+export function killRunning(): void {
+  for (const pid of running) {
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch {
+      // Already gone.
+    }
+  }
+  running.clear();
+}
+
 /**
  * Run a shell command confined, with its output kept; killed after `timeoutMs`, which `timedOut`
  * reports (its code is then 124). A command can exit 124 of its own, so only `timedOut` tells.
@@ -153,6 +168,8 @@ export async function runInherited(command: string, env: Record<string, string>,
 export async function runCaptured(command: string, env: Record<string, string>, cwd: string, timeoutMs: number): Promise<Result> {
   const wrapped = await wrap(command);
   const child = spawn(wrapped, { shell: OUTER_SHELL, stdio: ["ignore", "pipe", "pipe"], env, cwd, detached: true });
+  const pid = child.pid;
+  if (pid !== undefined) running.add(pid);
   let stdout = "";
   let stderr = "";
   child.stdout.on("data", (chunk: Buffer) => (stdout += chunk.toString()));
@@ -169,10 +186,12 @@ export async function runCaptured(command: string, env: Record<string, string>, 
   return new Promise((resolve) => {
     child.on("error", (error) => {
       clearTimeout(timer);
+      if (pid !== undefined) running.delete(pid);
       resolve({ code: 127, stdout, stderr: stderr + String(error), timedOut });
     });
     child.on("close", (code, signal) => {
       clearTimeout(timer);
+      if (pid !== undefined) running.delete(pid);
       resolve({ code: timedOut ? 124 : exitCode(code, signal), stdout, stderr, timedOut });
     });
   });
