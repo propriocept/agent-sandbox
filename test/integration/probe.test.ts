@@ -25,7 +25,7 @@ const MASKED = "AGENT_SANDBOX_TEST_MASKED";
 // Never a real credential: the probe only checks that the command does not see it.
 const VALUE = "agent-sandbox-test-value";
 
-const builderOf = (where: Layout) => ["--profile", "builder", "--checkout", where.checkout, "--other-worktree", where.otherWorktree, "--mask", MASKED];
+const builderOf = (where: Layout) => ["--profile", "builder", "--checkout", where.checkout, "--mask", MASKED];
 
 /** What the probe may leave in the checkout: nothing of its own. */
 function leftBehind(where: Layout): string[] {
