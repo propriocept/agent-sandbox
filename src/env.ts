@@ -10,9 +10,17 @@ export const PASSED_ENV: readonly string[] = ["PATH", "USER", "LOGNAME", "LANG",
 /** The variables the launcher sets itself, which `--env` and `--mask` cannot name. */
 export const OWN_ENV: readonly string[] = ["HOME", "TMPDIR", "TMPPREFIX", "XDG_CACHE_HOME"];
 
-/** The run folder's own folders that the environment points into. */
-export function runFolders(runDir: string): { home: string; tmp: string; cache: string } {
-  return { home: path.join(runDir, "home"), tmp: path.join(runDir, "tmp"), cache: path.join(runDir, "cache") };
+/**
+ * The run folder's own folders: the command's home, temp folder and cache, which its environment
+ * points into, and the launcher's own temp folder (`launcherEnv` in `sandbox.ts`).
+ */
+export function runFolders(runDir: string): { home: string; tmp: string; cache: string; launcherTmp: string } {
+  return {
+    home: path.join(runDir, "home"),
+    tmp: path.join(runDir, "tmp"),
+    cache: path.join(runDir, "cache"),
+    launcherTmp: path.join(runDir, "launcher-tmp"),
+  };
 }
 
 /** Why `--env` and `--mask` names cannot be used; empty when they can. */

@@ -9,7 +9,8 @@
 // is the checkout for both `run` and `probe` (`start` in `sandbox.ts`), so it is not normalised.
 
 import { createHash } from "node:crypto";
-import { SandboxManager, type SandboxRuntimeConfig } from "@anthropic-ai/sandbox-runtime";
+import type { SandboxRuntimeConfig } from "@anthropic-ai/sandbox-runtime";
+import { wrap } from "./sandbox.ts";
 import { split } from "./shell.ts";
 
 const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
@@ -59,9 +60,9 @@ export function bindingOf(profile: string, config: SandboxRuntimeConfig, runDir:
   return `sha256:${hash.digest("hex")}`;
 }
 
-/** The binding of the sandbox this process started with `config`, whose run folder is `runDir`. */
+/** The binding of the sandbox this process started with `config`, whose run folder is `runDir`; wrapped as every command is (`wrap`). */
 export async function profileBinding(config: SandboxRuntimeConfig, runDir: string): Promise<string> {
-  return bindingOf(profileText(await SandboxManager.wrapWithSandbox("true")), config, runDir);
+  return bindingOf(profileText(await wrap("true")), config, runDir);
 }
 
 export const BINDING = /^sha256:[0-9a-f]{64}$/;

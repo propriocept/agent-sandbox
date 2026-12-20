@@ -4,6 +4,7 @@
 import { spawn } from "node:child_process";
 import { constants } from "node:os";
 import { SandboxManager, type SandboxRuntimeConfig } from "@anthropic-ai/sandbox-runtime";
+import { runFolders } from "./env.ts";
 
 export type Result = { code: number; stdout: string; stderr: string };
 
@@ -19,23 +20,41 @@ let startedFrom: string | undefined;
  */
 export const LAUNCHER_PATH = "/usr/bin:/bin";
 
-/** The PATH this process had before `start`, which `stop` puts back; `null` when it had none. */
-let pathBefore: string | null | undefined;
+/** The launcher's variables before `start`, which `stop` puts back. */
+let envBefore: SavedEnv | undefined;
 
-/**
- * Give `env` the launcher's PATH and return the one it had, `null` for none. The command's own
- * environment keeps the caller's PATH: build it (`commandEnv`) before `start`.
- */
-export function confinePath(env: Record<string, string | undefined>): string | null {
-  const before = env["PATH"] ?? null;
-  env["PATH"] = LAUNCHER_PATH;
+/** The values `setEnv` replaced, to put back with `restoreEnv`; `null` for a variable that was unset. */
+export type SavedEnv = Record<string, string | null>;
+
+/** Set `values` in `env` and return what they replaced. */
+export function setEnv(env: Record<string, string | undefined>, values: Readonly<Record<string, string>>): SavedEnv {
+  const before: SavedEnv = {};
+  for (const [name, value] of Object.entries(values)) {
+    before[name] = env[name] ?? null;
+    env[name] = value;
+  }
   return before;
 }
 
-/** Put back in `env` the PATH `confinePath` returned. */
-export function restorePath(env: Record<string, string | undefined>, before: string | null): void {
-  if (before === null) delete env["PATH"];
-  else env["PATH"] = before;
+/** Put back in `env` what `setEnv` replaced. */
+export function restoreEnv(env: Record<string, string | undefined>, before: SavedEnv): void {
+  for (const [name, value] of Object.entries(before)) {
+    if (value === null) delete env[name];
+    else env[name] = value;
+  }
+}
+
+/**
+ * The launcher's own variables while the sandbox is up, for the run folder `runDir`: its PATH is
+ * `LAUNCHER_PATH`; its TMPDIR, and so `os.tmpdir()`, is the run folder's `launcher-tmp`, where the
+ * library makes the folders of its TLS-terminating CA (`srt-ca-XXXXXX`: a key, a certificate, a
+ * trust bundle) and removes them on `stop`, so nothing of a start lies outside the run folder; and
+ * CLAUDE_CODE_TMPDIR, from which the library sets the command's TMPDIR, is the run folder's `tmp`.
+ * The command's own environment keeps the caller's PATH: build it (`commandEnv`) before `start`.
+ */
+export function launcherEnv(runDir: string): Record<string, string> {
+  const { tmp, launcherTmp } = runFolders(runDir);
+  return { PATH: LAUNCHER_PATH, TMPDIR: launcherTmp, CLAUDE_CODE_TMPDIR: tmp };
 }
 
 /** The shell the library runs the command with inside `sandbox-exec`, by path. */
@@ -55,35 +74,37 @@ export function absoluteEnv(wrapped: string): string {
 }
 
 /** `command` wrapped to run confined, with every program outside the sandbox named by path. */
-async function wrap(command: string): Promise<string> {
+export async function wrap(command: string): Promise<string> {
   return absoluteEnv(await SandboxManager.wrapWithSandbox(command, COMMAND_SHELL));
 }
 
 /**
- * Start the runtime with `config`. `tmp` becomes the command's TMPDIR: the runtime sets TMPDIR
- * inside the sandbox from this process's CLAUDE_CODE_TMPDIR (or `/tmp/claude` without one). The
- * runtime derives some write denies from this process's working folder (Git hooks and
- * configuration, shell profiles, `.mcp.json`, `.vscode`, `.idea`, `.claude/commands`,
- * `.claude/agents`, there and beneath it), so this process works from `checkout` until `stop`:
- * the denies then cover the command's own tree, whoever started the launcher where, and a probe
- * and a run of the same checkout get the same profile. Its own PATH is `LAUNCHER_PATH` until
- * `stop`.
+ * Start the runtime with `config` for the run folder `runDir`, whose `tmp` becomes the command's
+ * TMPDIR; this process's own variables are `launcherEnv(runDir)` until `stop`. The runtime derives
+ * some write denies from this process's working folder (Git hooks and configuration, shell
+ * profiles, `.mcp.json`, `.vscode`, `.idea`, `.claude/commands`, `.claude/agents`, there and
+ * beneath it), so this process works from `checkout` until `stop`: the denies then cover the
+ * command's own tree, whoever started the launcher where, and a probe and a run of the same
+ * checkout get the same profile.
  */
-export async function start(config: SandboxRuntimeConfig, tmp: string, checkout: string): Promise<void> {
-  process.env["CLAUDE_CODE_TMPDIR"] = tmp;
+export async function start(config: SandboxRuntimeConfig, runDir: string, checkout: string): Promise<void> {
   startedFrom ??= process.cwd();
-  if (pathBefore === undefined) pathBefore = confinePath(process.env);
+  envBefore ??= setEnv(process.env, launcherEnv(runDir));
   process.chdir(checkout);
   await SandboxManager.initialize(config);
 }
 
+/** Stop the runtime, which removes its CA folders, then put back the working folder and variables `start` changed. */
 export async function stop(): Promise<void> {
-  SandboxManager.cleanupAfterCommand();
-  await SandboxManager.reset();
-  if (startedFrom !== undefined) process.chdir(startedFrom);
-  startedFrom = undefined;
-  if (pathBefore !== undefined) restorePath(process.env, pathBefore);
-  pathBefore = undefined;
+  try {
+    SandboxManager.cleanupAfterCommand();
+    await SandboxManager.reset();
+  } finally {
+    if (startedFrom !== undefined) process.chdir(startedFrom);
+    startedFrom = undefined;
+    if (envBefore !== undefined) restoreEnv(process.env, envBefore);
+    envBefore = undefined;
+  }
 }
 
 function exitCode(code: number | null, signal: NodeJS.Signals | null): number {

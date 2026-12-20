@@ -3,14 +3,14 @@
 import "./ci-only.ts";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { SandboxManager } from "@anthropic-ai/sandbox-runtime";
 import { normalised, profileText } from "../../src/binding.ts";
 import { runFolders } from "../../src/env.ts";
 import { builder } from "../../src/profiles.ts";
-import { start, stop } from "../../src/sandbox.ts";
+import { start, stop, wrap } from "../../src/sandbox.ts";
 import { quote } from "../../src/shell.ts";
 import { CLI, git, HOME_SECRETS, layout, README_TEXT, runCli, SECRET } from "./helpers.ts";
 
@@ -255,21 +255,26 @@ test("the CLI refuses a $HOME other than the user's home, 125, before any sandbo
 });
 
 // The binding must not depend on the run folder: the same slots with another run folder give the
-// same normalised profile. Compared as text, so a difference shows where it lies.
+// same normalised profile. Compared as text, so a difference shows where it lies. The runtime's CA
+// folders are made in the run folder's launcher-tmp, never in the system's temp folder.
 test("the normalised profile is the same for two run folders", async (t) => {
   const { home, checkout, otherWorktree, root } = layout(t);
+  const systemCaFolders = () => readdirSync(tmpdir()).filter((name) => name.startsWith("srt-ca-"));
+  const before = systemCaFolders();
   const texts: string[] = [];
   for (const name of ["run-a", "run-bb"]) {
     const runDir = path.join(root, name);
     for (const folder of Object.values(runFolders(runDir))) mkdirSync(folder, { recursive: true });
     const { config } = builder({ home, checkout, runDir, toolDirs: [], otherWorktrees: [otherWorktree], masks: [] });
-    await start(config, runFolders(runDir).tmp, checkout);
+    await start(config, runDir, checkout);
     try {
-      texts.push(normalised(profileText(await SandboxManager.wrapWithSandbox("true")), runDir));
+      texts.push(normalised(profileText(await wrap("true")), runDir));
     } finally {
       await stop();
     }
   }
 
   assert.deepEqual(texts[1]?.split("\n"), texts[0]?.split("\n"));
+  assert.ok(texts[0]?.includes("<run-dir>/launcher-tmp/srt-ca-<random>/"), texts[0]);
+  assert.deepEqual(systemCaFolders().filter((name) => !before.includes(name)), []);
 });

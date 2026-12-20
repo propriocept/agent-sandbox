@@ -154,7 +154,7 @@ async function runCommand(args: string[], home: () => string): Promise<number> {
   const env = commandEnv(process.env, slots.runDir, request.names, slots.masks);
   const { config } = request.profile(slots);
   try {
-    await start(config, runFolders(slots.runDir).tmp, slots.checkout);
+    await start(config, slots.runDir, slots.checkout);
   } catch (error) {
     await stopQuietly();
     throw new LauncherError(`the sandbox did not start: ${message(error)}`);
