@@ -1,0 +1,86 @@
+// What the integration tests share: a layout under a fake home, and running the CLI against it.
+// They never use the real home: each run goes through `cli-at-fake-home.ts`, which takes the home
+// from $HOME, and is given the fake one, which holds fake secrets where real ones would be, with
+// the checkout and another worktree inside it. So the home is denied, the checkout is given back, and the denies nested inside the
+// checkout are what the tests exercise.
+
+import "./ci-only.ts";
+import { spawnSync, type SpawnSyncReturns } from "node:child_process";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import type { TestContext } from "node:test";
+
+/** The real CLI, which takes the home from the user database. */
+export const CLI = path.join(import.meta.dirname, "..", "..", "src", "cli.ts");
+/** The CLI with the home taken from $HOME, for a fake home. */
+export const CLI_AT_FAKE_HOME = path.join(import.meta.dirname, "cli-at-fake-home.ts");
+
+/** Never a real credential: each fake secret file holds it, and the tests check it is not read. */
+export const SECRET = "agent-sandbox-fake-secret";
+
+/** Where a home keeps secrets, relative to it; the fake home has a fake secret file at each. */
+export const HOME_SECRETS: readonly string[] = [
+  ".ssh/id_ed25519",
+  ".aws/credentials",
+  ".config/gh/hosts.yml",
+  ".claude/.credentials.json",
+  "Library/Keychains/login.keychain-db",
+];
+
+export type Layout = {
+  /** The fake home, which the CLI is given as $HOME. */
+  home: string;
+  /** A Git checkout of its own inside the home, holding `README` and `.env` files. */
+  checkout: string;
+  /** A linked worktree of the checkout inside the home, holding `notes.txt`. */
+  otherWorktree: string;
+  /** The run's own folder, outside the home. */
+  run: string;
+  /** The temp folder holding the home and the run folder, removed when the test ends. */
+  root: string;
+};
+
+/** A file that may be read: the checkout's `README`, which holds this. */
+export const README_TEXT = "readable";
+
+/** Run Git with the fake home `home` as $HOME and no system or global configuration. */
+export function git(home: string, args: string[]): void {
+  const done = spawnSync("git", args, {
+    encoding: "utf8",
+    // No configuration of the machine's or of any real home.
+    env: { PATH: process.env["PATH"] ?? "/usr/bin:/bin", HOME: home, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
+  });
+  if (done.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${done.stderr}`);
+}
+
+function write(file: string, text: string): void {
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(file, text);
+}
+
+/** A fresh layout in its own temp folder, removed when the test `t` ends. */
+export function layout(t: TestContext): Layout {
+  const root = realpathSync(mkdtempSync(path.join(tmpdir(), "agent-sandbox-it-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const home = path.join(root, "home");
+  for (const file of HOME_SECRETS) write(path.join(home, file), SECRET);
+  const checkout = path.join(home, "src", "app");
+  const otherWorktree = path.join(home, "src", "app-other");
+  mkdirSync(checkout, { recursive: true });
+  git(home, ["init", "-q", checkout]);
+  git(home, ["-C", checkout, "-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-q", "--allow-empty", "-m", "init"]);
+  git(home, ["-C", checkout, "worktree", "add", "-q", "-b", "other", otherWorktree]);
+  write(path.join(checkout, "README"), README_TEXT);
+  write(path.join(checkout, ".env"), SECRET);
+  write(path.join(checkout, "sub", ".env.local"), SECRET);
+  write(path.join(otherWorktree, "notes.txt"), SECRET);
+  const run = path.join(root, "run");
+  mkdirSync(run);
+  return { home, checkout, otherWorktree, run, root };
+}
+
+/** Run `agent-sandbox run` with `args`, the fake home `home` as $HOME and `env` added. */
+export function runCli(home: string, args: string[], env: Record<string, string> = {}): SpawnSyncReturns<string> {
+  return spawnSync(process.execPath, [CLI_AT_FAKE_HOME, "run", ...args], { encoding: "utf8", env: { ...process.env, HOME: home, ...env } });
+}
