@@ -76,9 +76,10 @@ export function otherWorktrees(checkout: string): string[] {
 
 /**
  * The checkout's Git layout. `checkout` is absolute with links resolved. A plain checkout's other
- * worktrees are those its `.git/worktrees` records. A linked worktree's are the main working tree
- * and every other worktree its common Git folder records; each record is checked against the
- * others, and anything that cannot be read or does not agree is refused (`WorktreeError`).
+ * worktrees are those its `.git/worktrees` records. A linked worktree's are every other linked
+ * worktree its common Git folder records; the main working tree is not among them, but in
+ * `linked.mainWorktree`. Each record is checked against the others, and anything that cannot be
+ * read or does not agree is refused (`WorktreeError`).
  */
 export function gitLayout(checkout: string): GitLayout {
   const gitFile = path.join(checkout, ".git");
