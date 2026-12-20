@@ -3,8 +3,9 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, symlinkSyn
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { LAUNCHER_FAILED, LauncherError, main, parseRequest, prepare, UsageError } from "../src/cli.ts";
+import { LAUNCHER_FAILED, LauncherError, main, parseRequest, prepare, takeFlag, UsageError } from "../src/cli.ts";
 import { homeProblem } from "../src/home.ts";
+import { PROBE_CANNOT } from "../src/probe.ts";
 import { quote, quoteAll, split, SplitError } from "../src/shell.ts";
 
 function layout(): { root: string; home: string; checkout: string; run: string } {
@@ -131,6 +132,15 @@ test("a platform other than macOS is the launcher's failure before the request i
   assert.throws(() => prepare([], {}, "linux", atElsewhere), (error: unknown) => error instanceof LauncherError && error.message === "agent-sandbox runs on macOS only, not on linux");
 });
 
+test("a flag is taken from the options, never from the command after --", () => {
+  assert.deepEqual(takeFlag(["--json", "--profile", "builder"], "--json"), { present: true, rest: ["--profile", "builder"] });
+  assert.deepEqual(takeFlag(["--profile", "builder"], "--json"), { present: false, rest: ["--profile", "builder"] });
+  assert.deepEqual(takeFlag(["--profile", "builder", "--", "echo", "--json"], "--json"), {
+    present: false,
+    rest: ["--profile", "builder", "--", "echo", "--json"],
+  });
+});
+
 test("a quoted word reads back as itself", () => {
   for (const word of ["plain", "", "a b", "it's", "$HOME", "a\nb", "--x=/y"]) {
     assert.deepEqual(split(quote(word)), [word]);
@@ -171,6 +181,22 @@ test("a run whose launcher fails with anything at all exits 125 with one line on
   assert.deepEqual(
     errors.mock.calls.map((call) => call.arguments),
     [["agent-sandbox run: something unforeseen"]],
+  );
+});
+
+test("a probe that fails with anything at all exits 2, never 1, with one line on stderr", { skip: process.platform === "darwin" ? false : "the platform check fails first elsewhere" }, async (t) => {
+  const { checkout } = layout();
+  const errors = t.mock.method(console, "error", () => {});
+  const unexpected = () => {
+    throw new TypeError("something unforeseen");
+  };
+
+  const code = await main(["probe", "--profile", "builder", "--checkout", checkout], unexpected);
+
+  assert.equal(code, PROBE_CANNOT);
+  assert.deepEqual(
+    errors.mock.calls.map((call) => call.arguments),
+    [["agent-sandbox probe: something unforeseen"]],
   );
 });
 

@@ -6,7 +6,8 @@ import { constants } from "node:os";
 import { SandboxManager, type SandboxRuntimeConfig } from "@anthropic-ai/sandbox-runtime";
 import { runFolders } from "./env.ts";
 
-export type Result = { code: number; stdout: string; stderr: string };
+/** A command's exit code and output; `timedOut` when it was killed for running too long, whatever its code. */
+export type Result = { code: number; stdout: string; stderr: string; timedOut: boolean };
 
 /** The working folder this process had before `start`, which `stop` goes back to. */
 let startedFrom: string | undefined;
@@ -96,6 +97,24 @@ export async function start(config: SandboxRuntimeConfig, runDir: string, checko
   await SandboxManager.initialize(config);
 }
 
+/**
+ * The lines of the violations the runtime records from now on, the proxy's refusals among them,
+ * appended as they are recorded; `stop` ends the recording. The runtime records a refusal before
+ * the proxy answers, so a refused command's lines are there by the time it exits.
+ */
+export function recordViolations(): { lines: string[]; stop: () => void } {
+  const store = SandboxManager.getSandboxViolationStore();
+  const lines: string[] = [];
+  let seen = store.getTotalCount();
+  const stop = store.subscribe((violations) => {
+    const total = store.getTotalCount();
+    const fresh = Math.min(total - seen, violations.length);
+    if (fresh > 0) lines.push(...violations.slice(-fresh).map((violation) => violation.line));
+    seen = total;
+  });
+  return { lines, stop };
+}
+
 /** Stop the runtime, which removes its CA folders, then put back the working folder and variables `start` changed. */
 export async function stop(): Promise<void> {
   try {
@@ -127,31 +146,61 @@ export async function runInherited(command: string, env: Record<string, string>,
   });
 }
 
-/** Run a shell command confined, with its output kept; killed after `timeoutMs` (exit 124). */
+/** How long a captured command killed for its time may keep its output open before it is given up on. */
+const KILL_GRACE_MS = 5_000;
+
+/** The process groups of the captured commands still running, which `killRunning` ends. */
+const running = new Set<number>();
+
+/** Kill every captured command still running, with its children: for a probe stopped by a signal. */
+export function killRunning(): void {
+  for (const pid of running) {
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch {
+      // Already gone.
+    }
+  }
+  running.clear();
+}
+
+/**
+ * Run a shell command confined, with its output kept; killed after `timeoutMs`, which `timedOut`
+ * reports (its code is then 124). A command can exit 124 of its own, so only `timedOut` tells.
+ */
 export async function runCaptured(command: string, env: Record<string, string>, cwd: string, timeoutMs: number): Promise<Result> {
   const wrapped = await wrap(command);
   const child = spawn(wrapped, { shell: OUTER_SHELL, stdio: ["ignore", "pipe", "pipe"], env, cwd, detached: true });
+  const pid = child.pid;
+  if (pid !== undefined) running.add(pid);
   let stdout = "";
   let stderr = "";
   child.stdout.on("data", (chunk: Buffer) => (stdout += chunk.toString()));
   child.stderr.on("data", (chunk: Buffer) => (stderr += chunk.toString()));
   let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    try {
-      if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL");
-    } catch {
-      child.kill("SIGKILL");
-    }
-  }, timeoutMs);
+  let grace: NodeJS.Timeout | undefined;
   return new Promise((resolve) => {
-    child.on("error", (error) => {
+    const done = (result: Result) => {
       clearTimeout(timer);
-      resolve({ code: 127, stdout, stderr: stderr + String(error) });
-    });
-    child.on("close", (code, signal) => {
-      clearTimeout(timer);
-      resolve({ code: timedOut ? 124 : exitCode(code, signal), stdout, stderr });
-    });
+      clearTimeout(grace);
+      if (pid !== undefined) running.delete(pid);
+      resolve(result);
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL");
+      } catch {
+        child.kill("SIGKILL");
+      }
+      // A process that left the group can hold the pipes open after the kill: stop waiting for them.
+      grace = setTimeout(() => {
+        child.stdout.destroy();
+        child.stderr.destroy();
+        done({ code: 124, stdout, stderr, timedOut });
+      }, KILL_GRACE_MS);
+    }, timeoutMs);
+    child.on("error", (error) => done({ code: 127, stdout, stderr: stderr + String(error), timedOut }));
+    child.on("close", (code, signal) => done({ code: timedOut ? 124 : exitCode(code, signal), stdout, stderr, timedOut }));
   });
 }

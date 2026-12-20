@@ -84,3 +84,25 @@ export function layout(t: TestContext): Layout {
 export function runCli(home: string, args: string[], env: Record<string, string> = {}): SpawnSyncReturns<string> {
   return spawnSync(process.execPath, [CLI_AT_FAKE_HOME, "run", ...args], { encoding: "utf8", env: { ...process.env, HOME: home, ...env } });
 }
+
+// The probe's request for a layout: the builder's slots on the fake home, with no run folder, as
+// the probe makes its own in the checkout.
+import { builder } from "../../src/profiles.ts";
+import type { ProbeRequest, ProbeSlots } from "../../src/probe.ts";
+
+/** The builder's probe request for a layout, masking `masks`. */
+export function builderRequest(where: Layout, masks: readonly string[] = []): ProbeRequest {
+  const slots: ProbeSlots = {
+    home: where.home,
+    checkout: where.checkout,
+    toolDirs: [],
+    otherWorktrees: [where.otherWorktree],
+    masks,
+  };
+  return { profile: builder, slots, names: [] };
+}
+
+/** Run `agent-sandbox probe` with `args`, the fake home `home` as $HOME and `env` added. */
+export function probeCli(home: string, args: string[], env: Record<string, string> = {}): SpawnSyncReturns<string> {
+  return spawnSync(process.execPath, [CLI_AT_FAKE_HOME, "probe", ...args], { encoding: "utf8", env: { ...process.env, HOME: home, ...env } });
+}
