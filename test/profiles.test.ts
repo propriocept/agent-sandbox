@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { builder, homeOrAbove, slotProblems, type Slots } from "../src/profiles.ts";
+import { builder, homeOrAbove, isFolder, slotProblems, type Slots } from "../src/profiles.ts";
 
 const SLOTS: Slots = {
   home: "/home/u",
@@ -117,4 +117,18 @@ test("a linked worktree, whose .git is a file, is refused as a checkout", () => 
   const problems = slotProblems({ ...SLOTS, home: "/nowhere", checkout: path.join(root, "app"), runDir: path.join(root, "run"), toolDirs: [] });
 
   assert.deepEqual(problems, [`--checkout ${path.join(root, "app")} has no .git folder of its own`]);
+});
+
+test("a folder that cannot be looked at is not a folder, and no error", { skip: process.getuid?.() === 0 ? "root reads any folder" : false }, (t) => {
+  const root = realpathSync(mkdtempSync(path.join(tmpdir(), "profiles-")));
+  const closed = path.join(root, "closed");
+  mkdirSync(path.join(closed, "inside"), { recursive: true });
+  chmodSync(closed, 0o000);
+  t.after(() => chmodSync(closed, 0o755));
+
+  assert.equal(isFolder(root), true);
+  assert.equal(isFolder(path.join(closed, "inside")), false);
+  assert.equal(isFolder(path.join(root, "missing")), false);
+  writeFileSync(path.join(root, "file"), "");
+  assert.equal(isFolder(path.join(root, "file")), false);
 });

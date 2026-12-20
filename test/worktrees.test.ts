@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -69,4 +69,16 @@ test("a .git/worktrees that is not a folder is refused", () => {
   symlinkSync(path.join(root, "elsewhere"), path.join(checkout, ".git", "worktrees"));
 
   assert.throws(() => otherWorktrees(checkout), WorktreeError);
+});
+
+test("a record that cannot be looked at is refused, naming it", { skip: process.getuid?.() === 0 ? "root reads any folder" : false }, (t) => {
+  const { root, checkout } = checkoutIn();
+  mkdirSync(path.join(root, "w"));
+  record(checkout, "w", path.join(root, "w", ".git"));
+  const records = path.join(checkout, ".git", "worktrees");
+  // Listable but not searchable: its names can be read, the records themselves cannot.
+  chmodSync(records, 0o444);
+  t.after(() => chmodSync(records, 0o755));
+
+  assert.throws(() => otherWorktrees(checkout), (error: Error) => error instanceof WorktreeError && error.message.startsWith(`cannot read ${path.join(records, "w")}: `));
 });

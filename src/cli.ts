@@ -5,8 +5,8 @@
 //
 // `run` exits with the command's own code, or 125 with one line on stderr when the launcher
 // itself fails: a platform other than macOS, a $HOME other than the user's home, a bad option, a
-// run folder it cannot make, a sandbox that does not start, or a profile other than the one
-// `--expect-profile` names.
+// run folder it cannot make, a sandbox that does not start, a profile other than the one
+// `--expect-profile` names, or anything else that goes wrong before the command's code is known.
 
 import { mkdirSync, realpathSync } from "node:fs";
 import { parseArgs } from "node:util";
@@ -109,7 +109,7 @@ export function makeRunFolders(runDir: string): void {
     try {
       mkdirSync(folder, { recursive: true });
     } catch (error) {
-      throw new LauncherError(`cannot make ${folder}: ${error instanceof Error ? error.message : String(error)}`);
+      throw new LauncherError(`cannot make ${folder}: ${message(error)}`);
     }
   }
 }
@@ -127,38 +127,63 @@ export function prepare(args: string[], launcher: Readonly<Record<string, string
   return request;
 }
 
+function message(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * `run`: the command's own exit code, or 125 with one line on stderr for any failure before that
+ * code is known, whatever was thrown. Once the command has ended, a sandbox that does not stop
+ * cleanly is reported on stderr and the command's code is kept.
+ */
 async function run(args: string[], home: () => string): Promise<number> {
-  let request: Request;
+  let code: number;
   try {
-    request = prepare(args, process.env, process.platform, home);
+    code = await runCommand(args, home);
   } catch (error) {
-    if (!(error instanceof LauncherError)) throw error;
-    console.error(`agent-sandbox run: ${error.message}`);
+    console.error(`agent-sandbox run: ${message(error)}`);
     return LAUNCHER_FAILED;
   }
+  return code;
+}
+
+async function runCommand(args: string[], home: () => string): Promise<number> {
+  const request = prepare(args, process.env, process.platform, home);
   const { slots } = request;
+  // Built before `start`, which gives the launcher a PATH of the system's folders: the command keeps the caller's.
   const env = commandEnv(process.env, slots.runDir, request.names, slots.masks);
   const { config } = request.profile(slots);
   try {
     await start(config, runFolders(slots.runDir).tmp, slots.checkout);
   } catch (error) {
-    console.error(`agent-sandbox run: the sandbox did not start: ${error instanceof Error ? error.message : String(error)}`);
-    return LAUNCHER_FAILED;
+    await stopQuietly();
+    throw new LauncherError(`the sandbox did not start: ${message(error)}`);
   }
+  let code: number;
   try {
     if (request.expectProfile !== undefined) {
       const binding = await profileBinding(config, slots.runDir);
-      if (binding !== request.expectProfile) {
-        console.error(`agent-sandbox run: the profile is ${binding}, not the probed ${request.expectProfile}`);
-        return LAUNCHER_FAILED;
-      }
+      if (binding !== request.expectProfile) throw new LauncherError(`the profile is ${binding}, not the probed ${request.expectProfile}`);
     }
-    return await runInherited(quoteAll(request.command), env, slots.checkout);
+    code = await runInherited(quoteAll(request.command), env, slots.checkout);
   } catch (error) {
-    console.error(`agent-sandbox run: ${error instanceof Error ? error.message : String(error)}`);
-    return LAUNCHER_FAILED;
-  } finally {
+    await stopQuietly();
+    throw error;
+  }
+  try {
     await stop();
+  } catch (error) {
+    console.error(`agent-sandbox run: the sandbox did not stop cleanly after the command: ${message(error)}`);
+  }
+  return code;
+}
+
+/** Stop the sandbox after a failure, which is the one reported, so a second one is not. */
+async function stopQuietly(): Promise<void> {
+  try {
+    await stop();
+  } catch {
+    // The first failure is the one reported.
   }
 }
 

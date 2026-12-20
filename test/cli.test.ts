@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { LauncherError, parseRequest, prepare, UsageError } from "../src/cli.ts";
+import { LAUNCHER_FAILED, LauncherError, main, parseRequest, prepare, UsageError } from "../src/cli.ts";
 import { homeProblem } from "../src/home.ts";
 import { quote, quoteAll, split, SplitError } from "../src/shell.ts";
 
@@ -156,4 +156,36 @@ test("split refuses an unclosed quote and a trailing backslash", () => {
   assert.throws(() => split("echo 'oops"), SplitError);
   assert.throws(() => split('echo "oops'), SplitError);
   assert.throws(() => split("echo \\"), SplitError);
+});
+
+test("a run whose launcher fails with anything at all exits 125 with one line on stderr", { skip: process.platform === "darwin" ? false : "the platform check fails first elsewhere" }, async (t) => {
+  const { checkout, run } = layout();
+  const errors = t.mock.method(console, "error", () => {});
+  const unexpected = () => {
+    throw new TypeError("something unforeseen");
+  };
+
+  const code = await main(["run", "--profile", "builder", "--checkout", checkout, "--run-dir", run, "--", "true"], unexpected);
+
+  assert.equal(code, LAUNCHER_FAILED);
+  assert.deepEqual(
+    errors.mock.calls.map((call) => call.arguments),
+    [["agent-sandbox run: something unforeseen"]],
+  );
+});
+
+test("a run whose checkout's worktree records cannot be looked at exits 125, not 1", { skip: process.platform !== "darwin" ? "the platform check fails first elsewhere" : process.getuid?.() === 0 ? "root reads any folder" : false }, async (t) => {
+  const { root, checkout, run } = layout();
+  const records = path.join(checkout, ".git", "worktrees");
+  mkdirSync(path.join(records, "w"), { recursive: true });
+  writeFileSync(path.join(records, "w", "gitdir"), `${path.join(root, "w", ".git")}\n`);
+  chmodSync(records, 0o444);
+  t.after(() => chmodSync(records, 0o755));
+  const errors = t.mock.method(console, "error", () => {});
+
+  const code = await main(["run", "--profile", "builder", "--checkout", checkout, "--run-dir", run, "--", "true"], atElsewhere);
+
+  assert.equal(code, LAUNCHER_FAILED);
+  assert.equal(errors.mock.callCount(), 1);
+  assert.match(String(errors.mock.calls[0]?.arguments[0]), /^agent-sandbox run: cannot read .*\/w: /);
 });

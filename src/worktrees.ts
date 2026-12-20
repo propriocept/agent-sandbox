@@ -28,7 +28,13 @@ export function otherWorktrees(checkout: string): string[] {
   const found = new Set<string>();
   for (const name of names) {
     const record = path.join(records, name);
-    if (!lstatSync(record).isDirectory()) continue;
+    let isFolder: boolean;
+    try {
+      isFolder = lstatSync(record).isDirectory();
+    } catch (error) {
+      throw new WorktreeError(`cannot read ${record}: ${message(error)}`);
+    }
+    if (!isFolder) continue;
     const gitdir = path.join(record, "gitdir");
     let written: string;
     try {

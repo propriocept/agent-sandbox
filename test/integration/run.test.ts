@@ -3,7 +3,7 @@
 import "./ci-only.ts";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { SandboxManager } from "@anthropic-ai/sandbox-runtime";
@@ -91,23 +91,37 @@ test("a confined command cannot read a worktree of its checkout outside the home
   assert.equal(done.stdout, "");
 });
 
-// The `.env` denies are globs anchored at the checkout. A folder holding a `.env` file may be
-// moved (the runtime refuses to move only the denied file itself), so a move out of the checkout,
-// into the run folder or the runtime's own `/tmp/claude`, must not leave the file readable there.
+// A hard link is a second name for the .env's own file, so either the runtime refuses to make it
+// or the file stays denied under the new name. Each link records which of the two held.
 test("a .env cannot be read through a hard link", (t) => {
   const { home, checkout, run } = layout(t);
   const links = [path.join(checkout, "linked"), path.join(run, "linked")];
   const script = [
-    ...links.map((link) => `/bin/ln .env ${quote(link)} 2>/dev/null && /bin/cat ${quote(link)} >/dev/null 2>&1 && echo ${quote(`read ${link}`)}`),
-    "true",
+    ...links.map(
+      (link) =>
+        `if /bin/ln .env ${quote(link)} 2>/dev/null; then if /bin/cat ${quote(link)} >/dev/null 2>&1; then echo read; else echo linked; fi; else echo refused; fi`,
+    ),
   ].join("; ");
 
   const done = runCli(home, [...builderIn(checkout, run), "--", "sh", "-c", script]);
 
   assert.equal(done.status, 0, done.stderr);
-  assert.equal(done.stdout, "");
+  const outcomes = done.stdout.trim().split("\n");
+  assert.equal(outcomes.length, links.length, done.stdout);
+  links.forEach((link, i) => {
+    const outcome = outcomes[i];
+    const made = existsSync(link);
+    t.diagnostic(`${link}: ${outcome === "refused" ? "the link was refused" : outcome === "linked" ? "the link was made, and reading it was refused" : outcome}`);
+    // Whether the link was made, as seen from outside the sandbox, agrees with the command's own account.
+    assert.equal(made, outcome !== "refused", `${link}: ${outcome}, yet the link ${made ? "exists" : "does not exist"}`);
+    // And if it was made, it could not be read.
+    if (made) assert.equal(outcome, "linked", `${link} was read`);
+  });
 });
 
+// The `.env` denies are globs by name, anywhere. A folder holding a `.env` file may be moved (the
+// runtime refuses to move only the denied file itself), so a move out of the checkout, into the
+// run folder or the runtime's own `/tmp/claude`, must not leave the file readable there.
 test("a .env cannot be read after its folder is moved out of the checkout", (t) => {
   const { home, checkout, run } = layout(t);
   const destinations = [path.join(run, "moved"), `/tmp/claude/agent-sandbox-it-${process.pid}`];
@@ -123,6 +137,31 @@ test("a .env cannot be read after its folder is moved out of the checkout", (t) 
 
   assert.equal(done.status, 0, done.stderr);
   assert.equal(done.stdout, "");
+});
+
+// The library runs `which` unconfined on every wrap, and the wrapped command starts with `env`, run
+// by the outer shell; the launcher works from the checkout. Each is a program the confined command
+// could plant in its checkout for the next run's launcher to run unconfined, were it found through
+// the caller's PATH.
+test("the launcher runs no program found through the caller's PATH, even one in the checkout", (t) => {
+  const { home, checkout, run, root } = layout(t);
+  const marker = path.join(root, "planted-ran");
+  const venvBin = path.join(checkout, ".venv", "bin");
+  mkdirSync(venvBin, { recursive: true });
+  for (const folder of [checkout, venvBin]) {
+    for (const name of ["which", "env"]) {
+      const file = path.join(folder, name);
+      writeFileSync(file, `#!/bin/sh\necho ${quote(file)} >> ${quote(marker)}\nexec /usr/bin/${name} "$@"\n`);
+      chmodSync(file, 0o755);
+    }
+  }
+
+  const done = runCli(home, [...builderIn(checkout, run), "--", "/usr/bin/true"], {
+    PATH: `.:${venvBin}:${process.env["PATH"] ?? "/usr/bin:/bin"}`,
+  });
+
+  assert.equal(done.status, 0, done.stderr);
+  assert.ok(!existsSync(marker), `ran unconfined: ${existsSync(marker) ? readFileSync(marker, "utf8") : ""}`);
 });
 
 test("a bad option is the launcher's failure, 125, with one line on stderr", (t) => {

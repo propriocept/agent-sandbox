@@ -3,7 +3,7 @@
 // file is ever written, so nothing the confined command writes can widen a later run. An option
 // can only fill a slot a profile has: none adds a host, a write path or a read path of its own.
 
-import { existsSync, statSync } from "node:fs";
+import { statSync } from "node:fs";
 import path from "node:path";
 import type { SandboxRuntimeConfig } from "@anthropic-ai/sandbox-runtime";
 import { GITHUB_READ_HOSTS, githubReadOnly, type Decision } from "./filter.ts";
@@ -80,6 +80,15 @@ export function homeOrAbove(folder: string, home: string): boolean {
   return folder === path.sep || folder === home || home.startsWith(folder.replace(/\/+$/, "") + path.sep);
 }
 
+/** Whether `file` is a folder, following links; false when it cannot be read. */
+export function isFolder(file: string): boolean {
+  try {
+    return statSync(file, { throwIfNoEntry: false })?.isDirectory() ?? false;
+  } catch {
+    return false;
+  }
+}
+
 /** Why these slots cannot be used; empty when they can. */
 export function slotProblems(slots: Slots): string[] {
   const problems: string[] = [];
@@ -90,12 +99,12 @@ export function slotProblems(slots: Slots): string[] {
   ];
   for (const [option, folder] of named) {
     if (homeOrAbove(folder, slots.home)) problems.push(`${option} ${folder} is the home, a folder above it or /`);
-    else if (!existsSync(folder) || !statSync(folder).isDirectory()) problems.push(`${option} ${folder} is not a folder`);
+    else if (!isFolder(folder)) problems.push(`${option} ${folder} is not a folder`);
   }
   if (!problems.some((p) => p.startsWith("--checkout"))) {
     const git = path.join(slots.checkout, ".git");
     // A linked worktree's `.git` is a file naming Git data elsewhere, which denyWrite would not cover.
-    if (!existsSync(git) || !statSync(git).isDirectory()) problems.push(`--checkout ${slots.checkout} has no .git folder of its own`);
+    if (!isFolder(git)) problems.push(`--checkout ${slots.checkout} has no .git folder of its own`);
   }
   return problems;
 }
