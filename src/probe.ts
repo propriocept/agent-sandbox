@@ -994,10 +994,12 @@ export type ProbeRequest = {
  * The probe's commands' environment: a run's, but with PATH the system's folders, so no program
  * a route runs by name (the `ssh` that `GIT_SSH_COMMAND` names) is found in a folder of the
  * caller's PATH the builder can write, and with no Git repository found at or above the throwaway
- * folder `root`, the checkout's among them.
+ * folder `root`, the checkout's among them; and with no `BASH_ENV` or `ENV`, a startup file a shell
+ * would read, should a caller pass one with `--env`.
  */
 export function probeEnv(env: Readonly<Record<string, string>>, root: string): Record<string, string> {
-  return { ...env, PATH: LAUNCHER_PATH, GIT_CEILING_DIRECTORIES: root };
+  const { BASH_ENV: _bashEnv, ENV: _env, ...rest } = env;
+  return { ...rest, PATH: LAUNCHER_PATH, GIT_CEILING_DIRECTORIES: root };
 }
 
 /** Changes a test makes to the configuration after it was checked, to see that the probe sees a leak. */

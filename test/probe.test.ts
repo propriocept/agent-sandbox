@@ -388,7 +388,7 @@ test("Git and Python are the real programs behind Xcode's stubs where xcrun name
 test("the probe's commands load nothing from their folder: Python isolated, curl with no .curlrc, PATH the system's, no Git repository above", () => {
   assert.equal(TOOLS.python3, "/usr/bin/python3 -I");
   assert.ok(TOOLS.curl.endsWith(" -q"));
-  const env = probeEnv({ PATH: ".:/w/app/.venv/bin:/usr/bin", HOME: "/r/home" }, "/w/app/.agent-sandbox-probe-x");
+  const env = probeEnv({ PATH: ".:/w/app/.venv/bin:/usr/bin", HOME: "/r/home", BASH_ENV: "/w/app/rc", ENV: "/w/app/rc" }, "/w/app/.agent-sandbox-probe-x");
 
   assert.deepEqual(env, { PATH: "/usr/bin:/bin", HOME: "/r/home", GIT_CEILING_DIRECTORIES: "/w/app/.agent-sandbox-probe-x" });
 });
