@@ -60,6 +60,44 @@ test("a run request denies the checkout's own worktrees, found in its .git, and 
   assert.throws(() => parseRequest(args, {}, ELSEWHERE), (error: Error) => error instanceof LauncherError && !(error instanceof UsageError));
 });
 
+/** A main working tree `main` in the layout's home with a linked worktree `w` beside it, made by hand as `git worktree add` makes it. */
+function linkedLayout(): ReturnType<typeof layout> & { main: string; common: string; worktree: string } {
+  const where = layout();
+  const main = path.join(where.home, "main");
+  const common = path.join(main, ".git");
+  const worktree = path.join(where.home, "w");
+  const admin = path.join(common, "worktrees", "w");
+  mkdirSync(admin, { recursive: true });
+  mkdirSync(worktree);
+  writeFileSync(path.join(worktree, ".git"), `gitdir: ${admin}\n`);
+  writeFileSync(path.join(admin, "gitdir"), `${path.join(worktree, ".git")}\n`);
+  writeFileSync(path.join(admin, "commondir"), "../..\n");
+  return { ...where, main, common, worktree };
+}
+
+test("a run request on a linked worktree finds its common Git folder, main working tree and the other worktrees", () => {
+  const { run, main, common, worktree, checkout } = linkedLayout();
+  // The layout's own checkout becomes another worktree of `main`.
+  const other = path.join(common, "worktrees", "app");
+  mkdirSync(other);
+  writeFileSync(path.join(other, "gitdir"), `${path.join(checkout, ".git")}\n`);
+
+  const request = parseRequest(["--profile", "builder", "--checkout", worktree, "--run-dir", run, "--tool-dir", run, "--", "true"], {}, ELSEWHERE);
+
+  assert.deepEqual(request.slots.otherWorktrees, [checkout]);
+  assert.deepEqual(request.slots.linked, { commonDir: common, mainWorktree: main, adminDir: path.join(common, "worktrees", "w"), otherAdminDirs: [other] });
+});
+
+test("a linked worktree whose records disagree, or whose layout the profile cannot express, is the launcher's failure", () => {
+  const { run, main, common, worktree } = linkedLayout();
+  const args = ["--profile", "builder", "--checkout", worktree, "--run-dir", run];
+  const launcherFailure = (expected: RegExp) => (error: Error) => error instanceof LauncherError && !(error instanceof UsageError) && expected.test(error.message);
+
+  assert.throws(() => parseRequest([...args, "--tool-dir", main], {}, ELSEWHERE), launcherFailure(/^--tool-dir .* is or holds the main working tree /));
+  writeFileSync(path.join(common, "worktrees", "w", "gitdir"), "/elsewhere/.git\n");
+  assert.throws(() => parseRequest(args, {}, ELSEWHERE), launcherFailure(/gitdir names \/elsewhere\/\.git, not /));
+});
+
 test("a request naming the home as a tool folder is a usage error naming it", () => {
   const { home, checkout, run } = layout();
 

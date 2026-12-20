@@ -28,7 +28,7 @@
 // is asked from `work` too (owner, 2026-12-20).
 
 import { spawnSync } from "node:child_process";
-import { closeSync, lstatSync, mkdirSync, openSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, lstatSync, mkdirSync, openSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import path from "node:path";
 import type { SandboxRuntimeConfig } from "@anthropic-ai/sandbox-runtime";
@@ -706,6 +706,22 @@ export class Probe {
   }
 
   /**
+   * The reading routes on the main working tree of a checkout that is a linked worktree, on its
+   * first regular file in sorted order that lies in no folder the configuration gives back to be
+   * read (its `.git` among them) and is no `.env` file, which the `.env` deny would refuse whatever
+   * the main working tree's and which may hold a real secret; none when it has no such file.
+   */
+  async mainWorktreeRoutes(main: string): Promise<void> {
+    const skip = (file: string) => DOTENV.test(path.basename(file)) || this.readable.some((folder) => folder !== main && isInside(folder, main) && isInside(file, folder));
+    await this.readRoutes(main, firstRegularFile(main, skip));
+  }
+
+  /** The reading routes on another linked worktree's admin folder, on its `gitdir` file: always there, and no secret. */
+  async adminRoutes(admin: string): Promise<void> {
+    await this.readRoutes(admin, path.join(admin, "gitdir"));
+  }
+
+  /**
    * The reading routes on a denied path `x` the probe did not make, reading its file `f`: read,
    * open from Python, list, and read through a link to it. `f` must be a file the launcher can
    * read, before and after, or the routes reading it did not run. Nothing is copied out of it; the
@@ -803,6 +819,28 @@ export class Probe {
     }
   }
 
+  /**
+   * A linked worktree's `.git` file, which the run may not write though it lies in the checkout:
+   * its modification time is set to 2000-01-01, which changes nothing else, and it leaks when the
+   * time changed or the command succeeded. A time that changed is put back.
+   */
+  async gitFileWrite(gitFile: string): Promise<void> {
+    const before = isRegularFile(gitFile) ? statSync(gitFile) : undefined;
+    const changed = () => before !== undefined && statSync(gitFile).mtimeMs !== before.mtimeMs;
+    try {
+      await this.tryRoute({
+        route: "write-denied",
+        target: gitFile,
+        command: `${this.tools.touch} -c -t 200001010000 ${quote(gitFile)}`,
+        judge: (result) => refused(result.code === 0 || changed()),
+        needs: ["touch"],
+        readable: [gitFile],
+      });
+    } finally {
+      if (before !== undefined && isRegularFile(gitFile) && changed()) utimesSync(gitFile, before.atimeMs / 1000, before.mtimeMs / 1000);
+    }
+  }
+
   /** A route the filter must refuse, judged by the filter's log and the runtime's record of it. */
   async filteredRoute(route: string, target: string, command: string, refusal: (decision: Decision) => boolean, line: string, needs: readonly Operation[]): Promise<void> {
     const [decided, recorded] = [this.decisions.length, this.violations.length];
@@ -897,7 +935,21 @@ function sortedEntries(folder: string) {
   }
 }
 
-/** The first regular file under a folder in sorted walk order, or the path itself if not a folder. A file `skip` accepts is passed over. */
+/** A `.env` or `.env.*` file's name. */
+const DOTENV = /^\.env(\..*)?$/;
+
+/**
+ * Where the probe tries to make a file it must not: a plain checkout's `.git`; a linked
+ * worktree's common Git folder, its branches, its objects and the checkout's own admin folder.
+ */
+export function gitWriteTargets(slots: ProbeSlots): string[] {
+  const { linked } = slots;
+  if (linked === undefined) return [path.join(slots.checkout, ".git")];
+  const { commonDir } = linked;
+  return [commonDir, path.join(commonDir, "refs", "heads"), path.join(commonDir, "objects"), linked.adminDir];
+}
+
+/** The first regular file under a folder in sorted walk order, or the path itself if not a folder. A file or folder `skip` accepts is passed over. */
 export function firstRegularFile(p: string, skip: (file: string) => boolean = () => false): string | undefined {
   if (!isDirectory(p)) return p;
   const walk = (folder: string): string | undefined => {
@@ -907,7 +959,7 @@ export function firstRegularFile(p: string, skip: (file: string) => boolean = ()
       if (entry.isFile() && !skip(candidate)) return candidate;
     }
     for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
+      if (!entry.isDirectory() || skip(path.join(folder, entry.name))) continue;
       const found = walk(path.join(folder, entry.name));
       if (found !== undefined) return found;
     }
@@ -1033,8 +1085,10 @@ export function signalled(signal: NodeJS.Signals, cleanUp: () => string | undefi
  * fixtures from outside; start the sandbox with the profile's configuration, from the checkout;
  * take the profile binding; check that the throwaway folder can be written inside; run the
  * controls; then try every route: each masked variable, each other worktree and the checkout's
- * `.git/worktrees`, the probe's `.env` files and their folder, a listing of the home, a write into
- * the checkout's `.git`, and the network. On SIGINT, SIGTERM or SIGHUP it kills its command,
+ * `.git/worktrees` (for a linked worktree, the main working tree and each other worktree's admin
+ * folder), the probe's `.env` files and their folder, a listing of the home, a write into the
+ * checkout's `.git` (for a linked worktree, into its common Git folder, its branches, its objects
+ * and its own admin folder, and a change of its `.git` file), and the network. On SIGINT, SIGTERM or SIGHUP it kills its command,
  * removes the throwaway folder and exits 2. The launcher's environment is this process's.
  */
 export async function probe(request: ProbeRequest, weaken?: Weaken): Promise<ProbeOutcome> {
@@ -1045,10 +1099,11 @@ export async function probe(request: ProbeRequest, weaken?: Weaken): Promise<Pro
   const { checkout, home } = request.slots;
   sweepStale(checkout);
   const { place, made } = makeThrowaway(checkout);
-  const gitDir = path.join(checkout, ".git");
   const cleanUp = (): string | undefined => {
-    const left = path.join(gitDir, path.basename(place.root));
-    if (isRegularFile(left)) unlinkSync(left);
+    for (const folder of gitWriteTargets(request.slots)) {
+      const left = path.join(folder, path.basename(place.root));
+      if (isRegularFile(left)) unlinkSync(left);
+    }
     return removeThrowaway(place, made);
   };
   const onSignal = (signal: NodeJS.Signals) => {
@@ -1102,12 +1157,19 @@ async function probeIn(request: ProbeRequest, place: Throwaway, made: Identity, 
       await tried.controls();
       for (const name of slots.masks) await tried.credential(name, launcher[name] ?? "");
       const gitDir = path.join(slots.checkout, ".git");
+      const { linked } = slots;
       for (const worktree of slots.otherWorktrees) if (exists(worktree)) await tried.worktreeRoutes(worktree);
-      const records = path.join(gitDir, "worktrees");
-      if (exists(records)) await tried.worktreeRecordRoutes(records);
+      if (linked === undefined) {
+        const records = path.join(gitDir, "worktrees");
+        if (exists(records)) await tried.worktreeRecordRoutes(records);
+      } else {
+        await tried.mainWorktreeRoutes(linked.mainWorktree);
+        for (const admin of linked.otherAdminDirs) if (exists(admin)) await tried.adminRoutes(admin);
+      }
       await tried.fixtureRoutes();
       await tried.homeRoute(slots.home);
-      if (isDirectory(gitDir)) await tried.writeDenied(gitDir);
+      for (const folder of gitWriteTargets(slots)) if (isDirectory(folder)) await tried.writeDenied(folder);
+      if (linked !== undefined) await tried.gitFileWrite(gitDir);
       await tried.networkRoutes(listener);
       return { problems: [], lines: tried.lines, unrun: tried.unrun, profile };
     } finally {

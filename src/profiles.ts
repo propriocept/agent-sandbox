@@ -3,10 +3,12 @@
 // file is ever written, so nothing the confined command writes can widen a later run. An option
 // can only fill a slot a profile has: none adds a host, a write path or a read path of its own.
 
-import { statSync } from "node:fs";
+import { lstatSync, statSync } from "node:fs";
 import path from "node:path";
 import type { SandboxRuntimeConfig } from "@anthropic-ai/sandbox-runtime";
 import { GITHUB_READ_HOSTS, githubReadOnly, type Decision } from "./filter.ts";
+import { isInside } from "./paths.ts";
+import type { Linked } from "./worktrees.ts";
 
 /** The model's API: the one host a masked credential is sent to. */
 export const MODEL_API = "api.anthropic.com";
@@ -18,8 +20,13 @@ export type Slots = {
   checkout: string;
   runDir: string;
   toolDirs: readonly string[];
-  /** The checkout's linked worktrees, which the launcher finds in `<checkout>/.git/worktrees`. */
+  /**
+   * The checkout's other worktrees, which the launcher finds in its Git data: a plain checkout's
+   * in `<checkout>/.git/worktrees`, a linked worktree's in its common Git folder's.
+   */
   otherWorktrees: readonly string[];
+  /** For a checkout that is a linked worktree, its common Git folder, main working tree and admin folders; none for a plain one. */
+  linked?: Linked;
   /** Variables seen inside as a placeholder; the proxy puts the value back only for the model API. */
   masks: readonly string[];
 };
@@ -29,11 +36,19 @@ export type Built = { config: SandboxRuntimeConfig; decisions: Decision[] };
 /**
  * The builder: an agent that must not push or edit files outside its own domain. It reads and
  * writes its checkout and the run's folder, reads its programs' folders and nothing else of the
- * home, never writes the checkout's Git directory, and reaches the model API, PyPI and GitHub,
- * where it may only read.
+ * home, never writes the checkout's Git data, and reaches the model API, PyPI and GitHub, where it
+ * may only read.
+ *
+ * A linked worktree's Git data lies outside it, in the common Git folder `<main>/.git`: the
+ * builder reads that folder and never writes it, and reads nothing else of the main working tree,
+ * of another worktree or of another worktree's admin folder. The runtime emits the read denies,
+ * then the read allows, then again each literal deny strictly inside a literal allow
+ * (`generateReadRules`, `lateReadDenyFilters` in `dist/sandbox/macos-sandbox-utils.js`): so the
+ * main working tree is denied, its `.git` given back, and the other admin folders inside it
+ * denied again. `linkedProblems` refuses the layouts that order cannot express.
  */
 export function builder(slots: Slots): Built {
-  const { checkout, runDir } = slots;
+  const { checkout, runDir, linked } = slots;
   const gitDir = path.join(checkout, ".git");
   const { filter, decisions } = githubReadOnly();
   const config: SandboxRuntimeConfig = {
@@ -53,16 +68,20 @@ export function builder(slots: Slots): Built {
       denyRead: [
         slots.home,
         ...slots.otherWorktrees,
-        path.join(gitDir, "worktrees"),
+        // A plain checkout's records of its worktrees; a linked one's main working tree and the
+        // other worktrees' admin folders.
+        ...(linked === undefined ? [path.join(gitDir, "worktrees")] : [linked.mainWorktree, ...linked.otherAdminDirs]),
         // Anywhere, not only in the checkout: a folder of the checkout holding a .env can be moved
         // to any folder the command may write, and the file, keeping its name, must stay denied
         // there. A glob based at / also leaves the profile the same wherever the run folder is.
         "/**/.env",
         "/**/.env.*",
       ],
-      allowRead: [checkout, runDir, ...slots.toolDirs],
+      allowRead: [checkout, runDir, ...slots.toolDirs, ...(linked === undefined ? [] : [linked.commonDir])],
       allowWrite: [checkout, runDir],
-      denyWrite: [gitDir],
+      // A linked worktree's `.git` file names its Git data: rewritten, it would point Git outside
+      // the sandbox at hooks and configuration the command wrote.
+      denyWrite: linked === undefined ? [gitDir] : [gitDir, linked.commonDir],
     },
   };
   config.credentials = {
@@ -107,8 +126,55 @@ export function slotProblems(slots: Omit<Slots, "runDir"> & { runDir?: string })
   }
   if (!problems.some((p) => p.startsWith("--checkout"))) {
     const git = path.join(slots.checkout, ".git");
-    // A linked worktree's `.git` is a file naming Git data elsewhere, which denyWrite would not cover.
-    if (!isFolder(git)) problems.push(`--checkout ${slots.checkout} has no .git folder of its own`);
+    // A linked worktree's `.git` is a file naming Git data elsewhere, which the launcher reads (`gitLayout`).
+    if (!isFolder(git) && !isFile(git)) problems.push(`--checkout ${slots.checkout} has no .git folder or file`);
   }
+  return problems;
+}
+
+/** Whether `file` is a regular file, not following a link; false when it cannot be read. */
+function isFile(file: string): boolean {
+  try {
+    return lstatSync(file, { throwIfNoEntry: false })?.isFile() ?? false;
+  } catch {
+    return false;
+  }
+}
+
+/** Whether `a` and `b` are the same folder or one lies inside the other. */
+function overlap(a: string, b: string): boolean {
+  return isInside(a, b) || isInside(b, a);
+}
+
+/**
+ * Why a linked worktree's layout cannot be expressed by the builder's profile; empty when it can.
+ * Every path is absolute with links resolved. The common Git folder is given back to be read, so
+ * it must not be or lie above the home, or lie in, be or hold one of the home's secret folders.
+ * The main working tree is denied, its `.git` given back after: the runtime re-emits a deny after
+ * the allows only when it lies strictly inside an allowed folder, and that late deny would take
+ * the common Git folder back too; an allowed folder equal to it would open it whole. So the
+ * main working tree must not be the home or above it, and no folder the command reads (the
+ * checkout, the run folder, a tool folder) may be it or lie above it. The checkout must not lie
+ * in or hold the common Git folder, which it would then write.
+ */
+export function linkedProblems(slots: Omit<Slots, "runDir"> & { runDir?: string }, secretFolders: readonly string[]): string[] {
+  const { linked, home, checkout } = slots;
+  if (linked === undefined) return [];
+  const { commonDir, mainWorktree } = linked;
+  const problems: string[] = [];
+  if (homeOrAbove(commonDir, home)) problems.push(`the common Git folder ${commonDir} is the home, a folder above it or /`);
+  for (const secret of secretFolders) {
+    if (overlap(commonDir, secret)) problems.push(`the common Git folder ${commonDir} reaches the home's secret folder ${secret}`);
+  }
+  if (homeOrAbove(mainWorktree, home)) problems.push(`the main working tree ${mainWorktree} is the home, a folder above it or /`);
+  const reading: Array<[string, string]> = [
+    ["--checkout", checkout],
+    ...(slots.runDir === undefined ? [] : [["--run-dir", slots.runDir] as [string, string]]),
+    ...slots.toolDirs.map((dir): [string, string] => ["--tool-dir", dir]),
+  ];
+  for (const [option, folder] of reading) {
+    if (isInside(mainWorktree, folder)) problems.push(`${option} ${folder} is or holds the main working tree ${mainWorktree}`);
+  }
+  if (overlap(checkout, commonDir)) problems.push(`--checkout ${checkout} overlaps the common Git folder ${commonDir}`);
   return problems;
 }

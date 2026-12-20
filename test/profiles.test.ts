@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { builder, homeOrAbove, isFolder, slotProblems, type Slots } from "../src/profiles.ts";
+import { builder, homeOrAbove, isFolder, linkedProblems, slotProblems, type Slots } from "../src/profiles.ts";
 
 const SLOTS: Slots = {
   home: "/home/u",
@@ -109,15 +109,79 @@ test("the home, a folder above it and / are refused as any folder", () => {
   ]);
 });
 
-test("a linked worktree, whose .git is a file, is refused as a checkout", () => {
+test("a linked worktree, whose .git is a file, may be a checkout; one with no .git is refused", () => {
   const root = realTemp();
   mkdirSync(path.join(root, "app"));
+  mkdirSync(path.join(root, "bare"));
   writeFileSync(path.join(root, "app", ".git"), "gitdir: /elsewhere\n");
   mkdirSync(path.join(root, "run"));
+  const slots = { ...SLOTS, home: "/nowhere", runDir: path.join(root, "run"), toolDirs: [] };
 
-  const problems = slotProblems({ ...SLOTS, home: "/nowhere", checkout: path.join(root, "app"), runDir: path.join(root, "run"), toolDirs: [] });
+  assert.deepEqual(slotProblems({ ...slots, checkout: path.join(root, "app") }), []);
+  assert.deepEqual(slotProblems({ ...slots, checkout: path.join(root, "bare") }), [`--checkout ${path.join(root, "bare")} has no .git folder or file`]);
+});
 
-  assert.deepEqual(problems, [`--checkout ${path.join(root, "app")} has no .git folder of its own`]);
+const LINKED: Slots = {
+  ...SLOTS,
+  checkout: "/home/u/src/app-w",
+  otherWorktrees: ["/home/u/src/app-other"],
+  linked: {
+    commonDir: "/home/u/src/app/.git",
+    mainWorktree: "/home/u/src/app",
+    adminDir: "/home/u/src/app/.git/worktrees/app-w",
+    otherAdminDirs: ["/home/u/src/app/.git/worktrees/app-other"],
+  },
+};
+
+test("for a linked worktree the builder denies the main working tree and the other admin folders, reads the common Git folder and writes none of it", () => {
+  const { config } = builder(LINKED);
+
+  assert.deepEqual(config.filesystem, {
+    denyRead: [
+      "/home/u",
+      "/home/u/src/app-other",
+      "/home/u/src/app",
+      "/home/u/src/app/.git/worktrees/app-other",
+      "/**/.env",
+      "/**/.env.*",
+    ],
+    allowRead: ["/home/u/src/app-w", "/tmp/run", "/home/u/.local/share/claude/versions/2.1", "/home/u/src/app/.git"],
+    allowWrite: ["/home/u/src/app-w", "/tmp/run"],
+    denyWrite: ["/home/u/src/app-w/.git", "/home/u/src/app/.git"],
+  });
+});
+
+const SECRETS = ["/home/u/.ssh", "/home/u/.claude"];
+
+test("a plain checkout, and a linked worktree the profile can express, have no layout problem", () => {
+  assert.deepEqual(linkedProblems(SLOTS, SECRETS), []);
+  assert.deepEqual(linkedProblems(LINKED, SECRETS), []);
+  // The checkout inside the main working tree is given back after the main working tree's deny.
+  assert.deepEqual(linkedProblems({ ...LINKED, checkout: "/home/u/src/app/.worktrees/w" }, SECRETS), []);
+});
+
+test("a linked worktree's layout the profile cannot express is refused, naming why", () => {
+  const at = (main: string, rest: Partial<Slots> = {}): Slots => ({
+    ...LINKED,
+    ...rest,
+    linked: { commonDir: `${main}/.git`, mainWorktree: main, adminDir: `${main}/.git/worktrees/w`, otherAdminDirs: [] },
+  });
+
+  assert.deepEqual(linkedProblems(at("/home/u"), SECRETS), ["the main working tree /home/u is the home, a folder above it or /"]);
+  assert.deepEqual(linkedProblems(at("/home/u/.claude/plugins/p"), SECRETS), [
+    "the common Git folder /home/u/.claude/plugins/p/.git reaches the home's secret folder /home/u/.claude",
+  ]);
+  assert.deepEqual(linkedProblems(at("/home/u/src/app", { runDir: "/home/u/src", toolDirs: ["/home/u/src/app"] }), SECRETS), [
+    "--run-dir /home/u/src is or holds the main working tree /home/u/src/app",
+    "--tool-dir /home/u/src/app is or holds the main working tree /home/u/src/app",
+  ]);
+  assert.deepEqual(linkedProblems(at("/home/u/src/app/w/m", { checkout: "/home/u/src/app/w" }), SECRETS), [
+    "--checkout /home/u/src/app/w is or holds the main working tree /home/u/src/app/w/m",
+    "--checkout /home/u/src/app/w overlaps the common Git folder /home/u/src/app/w/m/.git",
+  ]);
+  assert.deepEqual(linkedProblems(at("/home/u/src/app", { checkout: "/home/u/src/app/.git/w" }), SECRETS), [
+    "--checkout /home/u/src/app/.git/w overlaps the common Git folder /home/u/src/app/.git",
+  ]);
 });
 
 test("a folder that cannot be looked at is not a folder, and no error", { skip: process.getuid?.() === 0 ? "root reads any folder" : false }, (t) => {
