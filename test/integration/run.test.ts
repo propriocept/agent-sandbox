@@ -52,6 +52,20 @@ test("a confined command can write its checkout and cannot write its .git or rea
   assert.ok(!done.stdout.includes("read-home"));
 });
 
+// The runtime builds the command's JAVA_TOOL_OPTIONS on top of the launcher's own value unless
+// the profile denies it, which the builder does.
+test("the launcher's own JAVA_TOOL_OPTIONS does not reach the command, the runtime's proxy agent does", (t) => {
+  const { home, checkout, run } = layout(t);
+
+  const done = runCli(home, [...builderIn(checkout, run), "--", "sh", "-c", 'echo "$JAVA_TOOL_OPTIONS"'], {
+    JAVA_TOOL_OPTIONS: `-Dsecret=${SECRET}`,
+  });
+
+  assert.equal(done.status, 0, done.stderr);
+  assert.ok(!done.stdout.includes(SECRET), done.stdout);
+  assert.ok(done.stdout.includes("-javaagent:"), done.stdout);
+});
+
 test("a confined command reads its checkout but no secret of the home, the other worktree, .git/worktrees or a .env", (t) => {
   const { home, checkout, otherWorktree, run } = layout(t);
   const denied = [

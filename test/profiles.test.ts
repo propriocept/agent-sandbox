@@ -51,11 +51,12 @@ test("the builder reaches the model API, PyPI and GitHub's read hosts, through t
   assert.equal(typeof network.filterRequest, "function");
 });
 
-test("a masked variable is put back only for the model API", () => {
+test("a masked variable is put back only for the model API, and the launcher's JAVA_TOOL_OPTIONS is left out", () => {
+  const javaDenied = { name: "JAVA_TOOL_OPTIONS", mode: "deny" };
   assert.deepEqual(builder(SLOTS).config.credentials, {
-    envVars: [{ name: "CLAUDE_CODE_OAUTH_TOKEN", mode: "mask", injectHosts: ["api.anthropic.com"] }],
+    envVars: [javaDenied, { name: "CLAUDE_CODE_OAUTH_TOKEN", mode: "mask", injectHosts: ["api.anthropic.com"] }],
   });
-  assert.equal(builder({ ...SLOTS, masks: [] }).config.credentials, undefined);
+  assert.deepEqual(builder({ ...SLOTS, masks: [] }).config.credentials, { envVars: [javaDenied] });
 });
 
 test("each build has a filter and a decision list of its own", () => {

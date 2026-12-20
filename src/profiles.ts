@@ -65,11 +65,15 @@ export function builder(slots: Slots): Built {
       denyWrite: [gitDir],
     },
   };
-  if (slots.masks.length > 0) {
-    config.credentials = {
-      envVars: slots.masks.map((name) => ({ name, mode: "mask" as const, injectHosts: [MODEL_API] })),
-    };
-  }
+  config.credentials = {
+    envVars: [
+      // The runtime builds the command's JAVA_TOOL_OPTIONS (its proxy agent, so Java tools use the
+      // proxy) on top of the launcher's own value. Denied, the launcher's value is left out and
+      // only the runtime's settings go in, so nothing of the launcher's environment gets in by it.
+      { name: "JAVA_TOOL_OPTIONS", mode: "deny" as const },
+      ...slots.masks.map((name) => ({ name, mode: "mask" as const, injectHosts: [MODEL_API] })),
+    ],
+  };
   return { config, decisions };
 }
 
