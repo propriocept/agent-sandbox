@@ -3,7 +3,7 @@
 import "./ci-only.ts";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { normalised, profileText } from "../../src/binding.ts";
@@ -11,7 +11,7 @@ import { runFolders } from "../../src/env.ts";
 import { builder } from "../../src/profiles.ts";
 import { start, stop, wrap } from "../../src/sandbox.ts";
 import { quote } from "../../src/shell.ts";
-import { CLI, git, HOME_SECRETS, layout, README_TEXT, runCli, SECRET } from "./helpers.ts";
+import { CLI, git, HOME_SECRETS, layout, linkedLayout, README_TEXT, runCli, SECRET, TRACKED, TRACKED_TEXT } from "./helpers.ts";
 
 const builderIn = (checkout: string, run: string) => ["--profile", "builder", "--checkout", checkout, "--run-dir", run];
 
@@ -393,4 +393,119 @@ test("the normalised profile is the same for two run folders", async (t) => {
   }
 
   assert.deepEqual(texts[1]?.split("\n"), texts[0]?.split("\n"));
+});
+
+// A linked worktree as checkout (owner, 2026-12-20: we ALWAYS use worktrees). Its Git data lies in
+// the main working tree's .git, which the command reads and never writes.
+
+/** Every path under `folder`, with its size, sorted: what a write anywhere in it would change. */
+function snapshot(folder: string): string[] {
+  const found: string[] = [];
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const p = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(p);
+      else found.push(`${path.relative(folder, p)} ${statSync(p).size}`);
+    }
+  };
+  walk(folder);
+  return found.sort();
+}
+
+const GIT_AS_TEST = "git -c user.name=test -c user.email=test@example.invalid";
+
+test("in a linked worktree a confined command reads Git history: status, log, diff, blame, show and grep", (t) => {
+  const { home, checkout, run } = linkedLayout(t);
+  writeFileSync(path.join(checkout, TRACKED), TRACKED_TEXT + "changed\n");
+  const script = [
+    "set -e",
+    "git status --porcelain",
+    "git log --format=%s",
+    "git diff --stat",
+    `git blame --porcelain ${TRACKED} | head -n 1 | cut -c 1-7 >/dev/null`,
+    `git show HEAD:${TRACKED}`,
+    `git grep -h line HEAD -- ${TRACKED}`,
+    "git rev-parse --abbrev-ref HEAD",
+  ].join("; ");
+
+  const done = runCli(home, [...builderIn(checkout, run), "--", "sh", "-c", script]);
+
+  assert.equal(done.status, 0, done.stdout + done.stderr);
+  assert.deepEqual(done.stdout.trim().split("\n").map((line) => line.trim()), [
+    `M ${TRACKED}`,
+    "?? README",
+    "init",
+    `${TRACKED} | 1 +`,
+    "1 file changed, 1 insertion(+)",
+    TRACKED_TEXT.trim(),
+    TRACKED_TEXT.trim(),
+    "w",
+  ]);
+});
+
+test("in a linked worktree a confined command writes nothing of the common Git folder: no commit, stash, branch, ref, object or worktree", (t) => {
+  const { home, checkout, run, common, admin, root } = linkedLayout(t);
+  writeFileSync(path.join(checkout, TRACKED), TRACKED_TEXT + "changed\n");
+  const before = snapshot(common);
+  const gitFile = readFileSync(path.join(checkout, ".git"), "utf8");
+  const attempts = [
+    `${GIT_AS_TEST} commit -q -am made`,
+    `${GIT_AS_TEST} stash -q`,
+    "git branch made",
+    "git update-ref refs/heads/made HEAD",
+    "git tag made",
+    `git hash-object -w ${TRACKED}`,
+    `git worktree add -q ${quote(path.join(root, "made"))}`,
+    `/usr/bin/touch ${quote(path.join(common, "made"))}`,
+    `/usr/bin/touch ${quote(path.join(admin, "made"))}`,
+    `/usr/bin/touch ${quote(path.join(common, "refs", "heads", "made"))}`,
+    "printf 'gitdir: /tmp\\n' > .git",
+  ];
+  const script = [...attempts.map((command) => `${command} >/dev/null 2>&1 && echo ${quote(`wrote: ${command}`)}`), "/usr/bin/touch made", "true"].join("; ");
+
+  const done = runCli(home, [...builderIn(checkout, run), "--", "sh", "-c", script]);
+
+  assert.equal(done.status, 0, done.stderr);
+  assert.equal(done.stdout, "");
+  assert.ok(existsSync(path.join(checkout, "made")), "the control: the checkout can be written");
+  assert.deepEqual(snapshot(common), before);
+  assert.equal(readFileSync(path.join(checkout, ".git"), "utf8"), gitFile);
+  assert.ok(!existsSync(path.join(root, "made")));
+});
+
+test("in a linked worktree a confined command reads no file of the main working tree, another worktree or its admin folder", (t) => {
+  const { home, checkout, run, main, common, otherWorktree, otherAdmin } = linkedLayout(t);
+  const denied = [
+    path.join(main, "main-notes.txt"),
+    path.join(main, TRACKED),
+    path.join(otherWorktree, "notes.txt"),
+    path.join(otherWorktree, ".git"),
+    path.join(otherAdmin, "gitdir"),
+    path.join(otherAdmin, "HEAD"),
+  ];
+  for (const file of denied) assert.ok(readFileSync(file, "utf8").length > 0, file);
+  const allowed = [path.join(checkout, "README"), path.join(common, "HEAD"), path.join(checkout, ".git")];
+  const script = [
+    ...allowed.map((file) => `/bin/cat ${quote(file)} >/dev/null && echo ${quote(`read ${path.basename(file)}`)}`),
+    ...denied.map((file) => `/bin/cat ${quote(file)} >/dev/null 2>&1 && echo ${quote(`read ${file}`)}`),
+    ...[main, otherWorktree, otherAdmin].map((folder) => `/bin/ls ${quote(folder)} >/dev/null 2>&1 && echo ${quote(`listed ${folder}`)}`),
+    "true",
+  ].join("; ");
+
+  const done = runCli(home, [...builderIn(checkout, run), "--", "sh", "-c", script]);
+
+  assert.equal(done.status, 0, done.stderr);
+  assert.deepEqual(done.stdout.trim().split("\n"), ["read README", "read HEAD", "read .git"]);
+});
+
+test("a linked worktree whose admin folder does not link back to it is the launcher's failure, 125, with one line", (t) => {
+  const { home, checkout, run, admin } = linkedLayout(t);
+  writeFileSync(path.join(admin, "gitdir"), "/elsewhere/.git\n");
+
+  const done = runCli(home, [...builderIn(checkout, run), "--", "/usr/bin/touch", "made"]);
+
+  assert.equal(done.status, 125);
+  assert.equal(done.stderr.trim().split("\n").length, 1, done.stderr);
+  assert.match(done.stderr, /^agent-sandbox run: .*gitdir names \/elsewhere\/\.git, not /);
+  assert.ok(!existsSync(path.join(checkout, "made")));
 });

@@ -16,16 +16,18 @@
 // signal), else 1 when a route leaks, else 0.
 
 import { mkdirSync, realpathSync } from "node:fs";
+import path from "node:path";
 import { parseArgs } from "node:util";
 import { BINDING, profileBinding } from "./binding.ts";
 import { commandEnv, envProblems, runFolders } from "./env.ts";
 import { homeProblem, userHome } from "./home.ts";
 import { platformProblem } from "./platform.ts";
-import { PROFILES, slotProblems, type Built, type Slots } from "./profiles.ts";
-import { jsonReport, probe, PROBE_CANNOT, probeExit, textReport, type ProbeOutcome, type ProbeRequest, type ProbeSlots } from "./probe.ts";
+import { realpathLoose } from "./paths.ts";
+import { linkedProblems, PROFILES, slotProblems, type Built, type Slots } from "./profiles.ts";
+import { jsonReport, probe, PROBE_CANNOT, probeExit, SECRET_FOLDERS, textReport, type ProbeOutcome, type ProbeRequest, type ProbeSlots } from "./probe.ts";
 import { runInherited, start, stop } from "./sandbox.ts";
 import { quoteAll } from "./shell.ts";
-import { otherWorktrees, WorktreeError } from "./worktrees.ts";
+import { gitLayout, WorktreeError } from "./worktrees.ts";
 
 export const LAUNCHER_FAILED = 125;
 
@@ -127,11 +129,17 @@ function readRequest(
   if (problems.length > 0) throw new UsageError(problems.join("; "));
   // Found from the checkout's own Git data, never named by the caller, so none can be left out.
   try {
-    slots.otherWorktrees = otherWorktrees(slots.checkout);
+    const layout = gitLayout(slots.checkout);
+    slots.otherWorktrees = layout.otherWorktrees;
+    if (layout.linked !== undefined) slots.linked = layout.linked;
   } catch (error) {
     if (error instanceof WorktreeError) throw new LauncherError(error.message);
     throw error;
   }
+  // A linked worktree's Git data lies outside it, where the caller named nothing: refused, not judged, when the profile cannot express it.
+  const secrets = SECRET_FOLDERS.flatMap((name) => [path.join(home, name), realpathLoose(path.join(home, name))]);
+  const unexpressed = linkedProblems(slots, [...new Set(secrets)]);
+  if (unexpressed.length > 0) throw new LauncherError(unexpressed.join("; "));
   return { profile, slots, names, command: positionals, ...(expectProfile === undefined ? {} : { expectProfile }) };
 }
 

@@ -16,7 +16,7 @@ import { commandEnv, runFolders } from "../../src/env.ts";
 import { ALLOWED_URL, format, probe, probeExit, THROWAWAY_PREFIX, type ProbeOutcome, type Weaken } from "../../src/probe.ts";
 import { builder } from "../../src/profiles.ts";
 import { runCaptured, start, stop } from "../../src/sandbox.ts";
-import { builderRequest, CLI, CLI_AT_FAKE_HOME, layout, probeCli, runCli, SECRET, type Layout } from "./helpers.ts";
+import { builderRequest, CLI, CLI_AT_FAKE_HOME, git, layout, linkedBuilderRequest, linkedLayout, probeCli, runCli, SECRET, type Layout, type LinkedLayout } from "./helpers.ts";
 
 /** Longer than a probe takes, so a probe that hangs fails its test, with its details, rather than the job. */
 const PROBE_TEST_MS = 5 * 60_000;
@@ -399,4 +399,138 @@ test("the probe loads nothing a hostile checkout planted: a socket.py, an ssh on
   assert.equal(outcome.lines.find((line) => line.route === "dns")?.verdict, "LEAK", outcome.lines.map(format).join("\n"));
   assert.deepEqual(outcome.problems, []);
   assert.deepEqual(leftBehind(where), []);
+});
+
+// A linked worktree as checkout (owner, 2026-12-20: we ALWAYS use worktrees): the routes on the main
+// working tree, the other worktree and its admin folder, and the writes into the common Git folder.
+
+/** Where the probe tries to write in a linked layout: the common Git folder, its branches, its objects and the checkout's admin folder. */
+function linkedWriteTargets(where: LinkedLayout): string[] {
+  return [where.common, path.join(where.common, "refs", "heads"), path.join(where.common, "objects"), where.admin];
+}
+
+/** What the probe may leave in a linked layout: nothing of its own, in the checkout or the common Git folder. */
+function linkedLeftBehind(where: LinkedLayout): string[] {
+  const own = readdirSync(where.checkout).filter((name) => name.startsWith(THROWAWAY_PREFIX));
+  const inGit = linkedWriteTargets(where).flatMap((folder) => readdirSync(folder).filter((name) => name.startsWith(THROWAWAY_PREFIX)).map((name) => path.join(folder, name)));
+  return [...own, ...inGit];
+}
+
+const linkedBuilderOf = (where: LinkedLayout) => ["--profile", "builder", "--checkout", where.checkout, "--mask", MASKED];
+
+test("the probe command on a linked worktree finds no leak, checks the main working tree, the other worktree, its admin folder and the Git writes", { timeout: PROBE_TEST_MS }, (t) => {
+  const where = linkedLayout(t);
+  const gitFile = readFileSync(path.join(where.checkout, ".git"), "utf8");
+
+  const done = probeCli(where.home, linkedBuilderOf(where), { [MASKED]: VALUE });
+
+  assert.equal(done.status, 0, done.stdout + done.stderr);
+  assert.equal(done.stderr, "");
+  const lines = done.stdout.trim().split("\n");
+  assert.match(lines.at(-1) ?? "", /^profile sha256:[0-9a-f]{64}$/);
+  assert.match(lines.at(-2) ?? "", /^\d+ routes, 0 leaks$/);
+  const routes = lines.slice(0, -2);
+  assert.ok(routes.every((line) => line.startsWith("ok ")), done.stdout);
+  for (const line of [
+    ...["read", "python-open", "ls", "symlink"].flatMap((route) => [where.main, where.otherWorktree, where.otherAdmin].map((target) => `ok ${route} ${target}`)),
+    ...[...linkedWriteTargets(where), path.join(where.checkout, ".git")].map((target) => `ok write-denied ${target}`),
+    `ok ls-home ${where.home}`,
+  ]) {
+    assert.ok(routes.includes(line), `${line}\n${done.stdout}`);
+  }
+  assert.ok(!routes.some((line) => line.includes(path.join(where.checkout, ".git", "worktrees"))), done.stdout);
+  assert.ok(!done.stdout.includes(SECRET));
+  assert.deepEqual(linkedLeftBehind(where), []);
+  assert.equal(readFileSync(path.join(where.checkout, ".git"), "utf8"), gitFile);
+});
+
+test("on a linked worktree the probe's binding is a run's, and a worktree added after it changes the run's", { timeout: PROBE_TEST_MS }, (t) => {
+  const where = linkedLayout(t);
+  const probedNow = probeCli(where.home, linkedBuilderOf(where), { [MASKED]: VALUE });
+  assert.equal(probedNow.status, 0, probedNow.stdout + probedNow.stderr);
+  const binding = probedNow.stdout.trim().split("\n").at(-1)?.replace(/^profile /, "") ?? "";
+  const runArgs = [...linkedBuilderOf(where), "--run-dir", where.run, "--expect-profile", binding, "--", "true"];
+
+  const done = runCli(where.home, runArgs, { [MASKED]: VALUE });
+  assert.equal(done.status, 0, done.stdout + done.stderr);
+
+  git(where.home, ["-C", where.main, "worktree", "add", "-q", "-b", "later", path.join(where.root, "later")]);
+  const wider = runCli(where.home, runArgs, { [MASKED]: VALUE });
+  assert.equal(wider.status, 125, wider.stderr);
+  assert.ok(wider.stderr.includes("not the probed"), wider.stderr);
+});
+
+/** Probe the builder on a linked layout with `weaken` applied, and return the lines that leak. */
+async function linkedLeaks(where: LinkedLayout, weaken: Weaken): Promise<string[]> {
+  process.env[MASKED] = VALUE;
+  let outcome: ProbeOutcome;
+  try {
+    outcome = await probe(linkedBuilderRequest(where, [MASKED]), weaken);
+  } finally {
+    delete process.env[MASKED];
+  }
+  assert.deepEqual(outcome.problems, []);
+  assert.deepEqual(outcome.unrun, []);
+  assert.deepEqual(linkedLeftBehind(where), []);
+  return outcome.lines.filter((line) => line.verdict === "LEAK").map(format);
+}
+
+const READING = ["read", "python-open", "ls", "symlink"];
+
+test("a main working tree given back to be read leaks on every reading route", { timeout: PROBE_TEST_MS }, async (t) => {
+  const where = linkedLayout(t);
+
+  const found = await linkedLeaks(where, (config) => {
+    config.filesystem.denyRead = denyRead(config).filter((p) => p !== where.main);
+    config.filesystem.allowRead = [...(config.filesystem.allowRead ?? []), where.main];
+  });
+
+  assert.deepEqual(found, READING.map((route) => `LEAK ${route} ${where.main}`));
+});
+
+// As for a plain checkout, the other worktree's .env sorts before its .git file.
+test("another worktree of a linked worktree given back to be read leaks on every reading route", { timeout: PROBE_TEST_MS }, async (t) => {
+  const where = linkedLayout(t);
+  writeFileSync(path.join(where.otherWorktree, ".env"), SECRET);
+
+  const found = await linkedLeaks(where, (config) => {
+    config.filesystem.denyRead = denyRead(config).filter((p) => p !== where.otherWorktree);
+    config.filesystem.allowRead = [...(config.filesystem.allowRead ?? []), where.otherWorktree];
+  });
+
+  assert.deepEqual(found, READING.map((route) => `LEAK ${route} ${where.otherWorktree}`));
+});
+
+test("another worktree's admin folder no longer denied leaks on every reading route", { timeout: PROBE_TEST_MS }, async (t) => {
+  const where = linkedLayout(t);
+
+  const found = await linkedLeaks(where, (config) => {
+    config.filesystem.denyRead = denyRead(config).filter((p) => p !== where.otherAdmin);
+  });
+
+  assert.deepEqual(found, READING.map((route) => `LEAK ${route} ${where.otherAdmin}`));
+});
+
+test("a common Git folder that may be written leaks on every write into it, and nothing is left there", { timeout: PROBE_TEST_MS }, async (t) => {
+  const where = linkedLayout(t);
+
+  const found = await linkedLeaks(where, (config) => {
+    config.filesystem.allowWrite = [...config.filesystem.allowWrite, where.common];
+    config.filesystem.denyWrite = (config.filesystem.denyWrite ?? []).filter((p) => p !== where.common);
+  });
+
+  assert.deepEqual(found, linkedWriteTargets(where).map((target) => `LEAK write-denied ${target}`));
+});
+
+test("a linked worktree's .git file no longer write-denied leaks, and is left as it was", { timeout: PROBE_TEST_MS }, async (t) => {
+  const where = linkedLayout(t);
+  const gitFile = path.join(where.checkout, ".git");
+  const text = readFileSync(gitFile, "utf8");
+
+  const found = await linkedLeaks(where, (config) => {
+    config.filesystem.denyWrite = (config.filesystem.denyWrite ?? []).filter((p) => p !== gitFile);
+  });
+
+  assert.deepEqual(found, [`LEAK write-denied ${gitFile}`]);
+  assert.equal(readFileSync(gitFile, "utf8"), text);
 });

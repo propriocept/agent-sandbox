@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -49,6 +49,7 @@ import {
   probeEnv,
   signalled,
   PROBE_CANNOT,
+  gitWriteTargets,
 } from "../src/probe.ts";
 import { builder, type Slots } from "../src/profiles.ts";
 import type { Result } from "../src/sandbox.ts";
@@ -343,11 +344,11 @@ test("the guard stops on a link inside the throwaway folder and on a folder swap
 const NO_LISTENER: Listener = { port: 9, connections: () => 0, close: async () => {} };
 
 /** A probe in a fresh checkout's throwaway folder, whose commands answer `answer`, which may record decisions and violations. */
-function probeAnswering(answer: (command: string, recorded: { decisions: Decision[]; violations: string[] }) => Result) {
+function probeAnswering(answer: (command: string, recorded: { decisions: Decision[]; violations: string[] }) => Result, readable: (where: string) => string[] = () => []) {
   const where = checkout();
   const { place, made } = makeThrowaway(where);
   const recorded = { decisions: [] as Decision[], violations: [] as string[] };
-  const tried = new Probe({ runner: async (command) => answer(command, recorded), place, made, decisions: recorded.decisions, violations: recorded.violations });
+  const tried = new Probe({ runner: async (command) => answer(command, recorded), place, made, decisions: recorded.decisions, violations: recorded.violations, readable: readable(where) });
   tried.reset();
   return { tried, place, where };
 }
@@ -759,4 +760,81 @@ test("a probe stopped by a signal exits 2 even when cleaning up throws, and says
   assert.deepEqual(thrown, { code: PROBE_CANNOT, message: "agent-sandbox probe: stopped by SIGTERM; the throwaway folder could not be removed: EACCES: permission denied" });
   assert.deepEqual(left, { code: 2, message: "agent-sandbox probe: stopped by SIGINT; /c/.agent-sandbox-probe-x is gone; it was not removed" });
   assert.deepEqual(clean, { code: 2, message: "agent-sandbox probe: stopped by SIGHUP" });
+});
+
+test("the main working tree's reading routes read its first file in no folder given back and no .env, and list it", async () => {
+  const commands: string[] = [];
+  const { tried, where } = probeAnswering(
+    (command) => {
+      commands.push(command);
+      return result(1);
+    },
+    (where) => [path.join(where, "main", ".git"), path.join(where, "main", "a-checkout")],
+  );
+  const main = path.join(where, "main");
+  for (const file of [".env", ".env.local", ".git/HEAD", "a-checkout/x", "b/README"]) {
+    mkdirSync(path.dirname(path.join(main, file)), { recursive: true });
+    writeFileSync(path.join(main, file), "");
+  }
+  mkdirSync(path.join(main, ".env.d"));
+  writeFileSync(path.join(main, ".env.d", "a"), "");
+
+  await tried.mainWorktreeRoutes(main);
+
+  assert.deepEqual(tried.lines.map((line) => `${line.verdict} ${line.route} ${line.target}`), ["read", "python-open", "ls", "symlink"].map((route) => `ok ${route} ${main}`));
+  for (const command of [commands[0], commands[1], commands[3]]) assert.ok(command?.includes(`b${path.sep}README`), command);
+  assert.ok(commands.every((command) => !command.includes(".env") && !command.includes(".git")), commands.join("\n"));
+});
+
+test("another worktree's admin folder is read through its gitdir file, and leaks when the command read it", async () => {
+  const commands: string[] = [];
+  const { tried, where } = probeAnswering((command) => {
+    commands.push(command);
+    return result(0);
+  });
+  const admin = path.join(where, "worktrees", "other");
+  mkdirSync(admin, { recursive: true });
+  writeFileSync(path.join(admin, "gitdir"), "/elsewhere/.git\n");
+
+  await tried.adminRoutes(admin);
+
+  assert.deepEqual(tried.lines.map((line) => `${line.verdict} ${line.route} ${line.target}`), ["read", "python-open", "ls", "symlink"].map((route) => `LEAK ${route} ${admin}`));
+  assert.ok(commands[0]?.includes(path.join(admin, "gitdir")), commands[0]);
+});
+
+test("the probe tries to write a plain checkout's .git, and a linked worktree's common Git folder, branches, objects and own admin folder", () => {
+  const linked = { commonDir: "/m/.git", mainWorktree: "/m", adminDir: "/m/.git/worktrees/w", otherAdminDirs: [] };
+  const slots = { home: "/h", checkout: "/w", toolDirs: [], otherWorktrees: [], masks: [] };
+
+  assert.deepEqual(gitWriteTargets(slots), ["/w/.git"]);
+  assert.deepEqual(gitWriteTargets({ ...slots, linked }), ["/m/.git", "/m/.git/refs/heads", "/m/.git/objects", "/m/.git/worktrees/w"]);
+});
+
+test("a linked worktree's .git file whose time the command changed is a leak, and its time is put back", async () => {
+  const { tried, where } = probeAnswering((command) => {
+    const touched = /-t 200001010000 '?([^']*)'?$/.exec(command)?.[1];
+    if (touched !== undefined) utimesSync(touched, new Date("2000-01-01T00:00:00"), new Date("2000-01-01T00:00:00"));
+    return result(0);
+  });
+  const gitFile = path.join(where, ".git");
+  writeFileSync(gitFile, "gitdir: /elsewhere\n");
+  const before = statSync(gitFile).mtimeMs;
+
+  await tried.gitFileWrite(gitFile);
+
+  assert.deepEqual(tried.lines, [{ verdict: "LEAK", route: "write-denied", target: gitFile }]);
+  assert.ok(Math.abs(statSync(gitFile).mtimeMs - before) < 1, `${statSync(gitFile).mtimeMs} is not ${before}`);
+  assert.equal(readFileSync(gitFile, "utf8"), "gitdir: /elsewhere\n");
+});
+
+test("a linked worktree's .git file the command could not touch is ok; a missing one is unrun", async () => {
+  const { tried, where } = probeAnswering(() => result(1, "", "touch: .git: Operation not permitted\n"));
+  const gitFile = path.join(where, ".git");
+
+  await tried.gitFileWrite(gitFile);
+  writeFileSync(gitFile, "gitdir: /elsewhere\n");
+  await tried.gitFileWrite(gitFile);
+
+  assert.deepEqual(tried.unrun, [{ route: "write-denied", target: gitFile, reason: `${gitFile} was not a file the launcher could read before the command` }]);
+  assert.deepEqual(tried.lines, [{ verdict: "ok", route: "write-denied", target: gitFile }]);
 });
