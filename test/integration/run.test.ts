@@ -66,6 +66,88 @@ test("the launcher's own JAVA_TOOL_OPTIONS does not reach the command, the runti
   assert.ok(done.stdout.includes("-javaagent:"), done.stdout);
 });
 
+// What the command gets, not what the launcher builds: the runtime adds variables of its own on top
+// of `commandEnv`, and once composed the launcher's JAVA_TOOL_OPTIONS into them. So the whole
+// environment the command sees is pinned to the README's Environment row of the builder profile.
+
+/** The README's Environment row: variables the command always has. */
+const ALWAYS_SET: readonly string[] = [
+  // The launcher sets these itself.
+  "HOME", "TMPDIR", "TMPPREFIX", "XDG_CACHE_HOME",
+  // The runtime adds these (`generateProxyEnvVars`, `wrapCommandWithSandboxMacOS`).
+  "SANDBOX_RUNTIME",
+  "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "PIP_CERT", "GIT_SSL_CAINFO",
+  "AWS_CA_BUNDLE", "CARGO_HTTP_CAINFO", "DENO_CERT", "CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE", "NIX_SSL_CERT_FILE",
+  "NO_PROXY", "no_proxy",
+  "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy", "GRPC_PROXY", "grpc_proxy",
+  "DOCKER_HTTP_PROXY", "DOCKER_HTTPS_PROXY", "FTP_PROXY", "ftp_proxy", "RSYNC_PROXY",
+  "GIT_CONFIG_PARAMETERS", "SRT_SSH_PROXY_COMMAND", "GIT_SSH_COMMAND",
+  "CLOUDSDK_PROXY_TYPE", "CLOUDSDK_PROXY_ADDRESS", "CLOUDSDK_PROXY_PORT", "CLOUDSDK_PROXY_USERNAME", "CLOUDSDK_PROXY_PASSWORD",
+  "JAVA_TOOL_OPTIONS",
+];
+/** The README's Environment row: variables the command has when its caller has them, or that its shell sets. */
+const MAYBE_SET: readonly string[] = ["PATH", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "SHELL", "PWD", "SHLVL", "_"];
+
+/** Names the launcher's environment holds that must not reach the command. */
+const UNPASSED: readonly string[] = [
+  "AGENT_SANDBOX_IT_ANY", "MY_APP_CONFIG", "lowercase_name", "X",
+  "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
+  "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY", "NPM_TOKEN",
+  "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "BASH_ENV", "ENV", "PYTHONPATH", "PYTHONSTARTUP", "PERL5OPT", "RUBYOPT",
+  "GIT_CONFIG_GLOBAL", "GIT_CONFIG_PARAMETERS", "GIT_SSH_COMMAND", "GIT_ASKPASS", "SSH_AUTH_SOCK",
+  "CLAUDE_TMPDIR", "CLAUDE_CODE_TMPDIR",
+  "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH",
+];
+
+test("a confined command's environment is the README's and holds nothing else of the launcher's", (t) => {
+  const { home, checkout, run } = layout(t);
+  const passed = "AGENT_SANDBOX_IT_PASSED";
+  const masked = "AGENT_SANDBOX_IT_MASKED";
+  // Each value ends in `-end`, so no marker is a prefix of another.
+  const marker = (name: string) => `agent-sandbox-env-marker-${name}-end`;
+  const launcher: Record<string, string> = {};
+  for (const name of [...UNPASSED, passed, masked]) launcher[name] = marker(name);
+  // The runtime itself reads the launcher's HTTPS_PROXY and NO_PROXY, for its proxy's way out, so
+  // those are left out: the command gets the runtime's own, checked below. DYLD_INSERT_LIBRARIES is
+  // left out too: the launcher's own Node would fail to load a library that is not there. Node
+  // reads NODE_OPTIONS, so its marker rides an option Node accepts there.
+  launcher["NODE_OPTIONS"] = `--title=${marker("NODE_OPTIONS")}`;
+
+  const done = runCli(home, [...builderIn(checkout, run), "--env", passed, "--mask", masked, "--", "/usr/bin/env"], launcher);
+
+  assert.equal(done.status, 0, done.stderr);
+  // A line that names no variable continues the value before it, so a value with a newline is still
+  // checked whole.
+  const entries: [string, string][] = [];
+  for (const line of done.stdout.split("\n")) {
+    const match = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(line);
+    const last = entries.at(-1);
+    if (match?.[1] !== undefined && match[2] !== undefined) entries.push([match[1], match[2]]);
+    else if (last !== undefined) last[1] += `\n${line}`;
+    else if (line !== "") assert.fail(`not a variable: ${line}`);
+  }
+  const env = new Map(entries);
+
+  const allowed = new Set([...ALWAYS_SET, ...MAYBE_SET, passed, masked]);
+  assert.deepEqual(entries.map(([name]) => name).filter((name) => !allowed.has(name)), [], done.stdout);
+  assert.deepEqual([...ALWAYS_SET, passed, masked].filter((name) => !env.has(name)), [], done.stdout);
+  const withoutPassed = done.stdout.replace(`${passed}=${marker(passed)}`, "");
+  assert.ok(!withoutPassed.includes("agent-sandbox-env-marker-"), done.stdout);
+  assert.equal(env.get(passed), marker(passed));
+  assert.ok((env.get(masked) ?? "") !== "", done.stdout);
+
+  const { home: runHome, tmp, cache } = runFolders(run);
+  assert.equal(env.get("HOME"), runHome);
+  assert.equal(env.get("TMPDIR"), tmp);
+  assert.equal(env.get("TMPPREFIX"), path.join(tmp, "zsh"));
+  assert.equal(env.get("XDG_CACHE_HOME"), cache);
+  assert.equal(env.get("SANDBOX_RUNTIME"), "1");
+  for (const name of ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"]) {
+    assert.match(env.get(name) ?? "", /^http:\/\/[^@\s]+@localhost:\d+$/, name);
+  }
+  assert.match(env.get("JAVA_TOOL_OPTIONS") ?? "", /^-javaagent:\S+ -Djava\.net\.preferIPv4Stack=true$/);
+});
+
 test("a confined command reads its checkout but no secret of the home, the other worktree, .git/worktrees or a .env", (t) => {
   const { home, checkout, otherWorktree, run } = layout(t);
   const denied = [
