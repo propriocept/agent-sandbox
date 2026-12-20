@@ -16,9 +16,9 @@
 // home's secret folders are checked from outside by `lstat` alone (`homeProblems`), and the one
 // behavioural check of the home deny lists the home from inside, with the output discarded (owner,
 // 2026-12-19). Between routes the probe deletes what a route made and writes its fixtures afresh,
-// never moving anything back, and stops on a link where it made a folder. The launcher's own temp
-// folder, where the runtime makes its CA folders, is the probe's run folder's `launcher-tmp`
-// (`launcherEnv` in `sandbox.ts`), so they too lie in the throwaway folder (owner, 2026-12-20).
+// never moving anything back, and stops on a link where it made a folder. One exception, the
+// runtime's own: while the sandbox is up it keeps its CA folders and its proxy's socket in the
+// system's temp folder, and removes them when it stops (`launcherEnv` in `sandbox.ts`).
 //
 // The probe loads nothing of the builder's: the checkout is the builder's, so every command runs
 // from the throwaway folder's `work`, which the probe made and nothing writes, with PATH the

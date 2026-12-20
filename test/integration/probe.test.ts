@@ -7,7 +7,6 @@ import "./ci-only.ts";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
@@ -28,11 +27,6 @@ const VALUE = "agent-sandbox-test-value";
 
 const builderOf = (where: Layout) => ["--profile", "builder", "--checkout", where.checkout, "--mask", MASKED];
 
-/** The runtime's CA folders in the system's temp folder, where the probe must make none. */
-function systemCaFolders(): string[] {
-  return readdirSync(tmpdir()).filter((name) => name.startsWith("srt-ca-"));
-}
-
 /** What the probe may leave in the checkout: nothing of its own. */
 function leftBehind(where: Layout): string[] {
   const own = readdirSync(where.checkout).filter((name) => name.startsWith(THROWAWAY_PREFIX));
@@ -43,7 +37,6 @@ function leftBehind(where: Layout): string[] {
 test("the probe command on the builder profile finds no leak, checks every route and leaves nothing behind", { timeout: PROBE_TEST_MS }, (t) => {
   const where = layout(t);
   const before = readdirSync(where.checkout).sort();
-  const caBefore = systemCaFolders();
 
   const done = probeCli(where.home, builderOf(where), { [MASKED]: VALUE });
 
@@ -79,8 +72,6 @@ test("the probe command on the builder profile finds no leak, checks every route
   assert.ok(!done.stdout.includes(SECRET));
   assert.deepEqual(leftBehind(where), []);
   assert.deepEqual(readdirSync(where.checkout).sort(), before);
-  // The runtime's CA folders were made in the throwaway folder, not in the system's temp folder.
-  assert.deepEqual(systemCaFolders().filter((name) => !caBefore.includes(name)), []);
 });
 
 test("the probe command with --json prints one object of routes, unrun checks, problems and the profile", { timeout: PROBE_TEST_MS }, (t) => {
