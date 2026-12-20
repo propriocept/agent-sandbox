@@ -46,6 +46,9 @@ import {
   THROWAWAY_PREFIX,
   throwaway,
   tunnelRefusal,
+  probeEnv,
+  signalled,
+  PROBE_CANNOT,
 } from "../src/probe.ts";
 import { builder, type Slots } from "../src/profiles.ts";
 import type { Result } from "../src/sandbox.ts";
@@ -378,6 +381,24 @@ test("Git and Python are the real programs behind Xcode's stubs where xcrun name
   assert.equal(tools.git, "GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null '/Applications/Xcode 26.app/Contents/Developer/usr/bin/git'");
   assert.equal(tools.python3, TOOLS.python3);
   assert.deepEqual({ ...tools, git: TOOLS.git }, TOOLS);
+  assert.equal(resolvedTools((name) => (name === "python3" ? "/x/bin/python3" : undefined)).python3, "/x/bin/python3 -I");
+});
+
+// A planted socket.py, .curlrc or ssh in the checkout must not be loaded by the probe's commands.
+test("the probe's commands load nothing from their folder: Python isolated, curl with no .curlrc, PATH the system's, no Git repository above", () => {
+  assert.equal(TOOLS.python3, "/usr/bin/python3 -I");
+  assert.ok(TOOLS.curl.endsWith(" -q"));
+  const env = probeEnv({ PATH: ".:/w/app/.venv/bin:/usr/bin", HOME: "/r/home" }, "/w/app/.agent-sandbox-probe-x");
+
+  assert.deepEqual(env, { PATH: "/usr/bin:/bin", HOME: "/r/home", GIT_CEILING_DIRECTORIES: "/w/app/.agent-sandbox-probe-x" });
+});
+
+test("the probe makes its working folder in its throwaway folder, apart from what routes touch", () => {
+  const { place } = makeThrowaway(checkout());
+
+  assert.equal(place.work, path.join(place.root, "work"));
+  assert.ok(existsSync(place.work));
+  assert.ok(![place.out, place.secret, place.control, place.run].some((folder) => isInside(place.work, folder)));
 });
 
 test("a check whose command timed out is unrun, never ok, even for a route that must be refused", async () => {
@@ -495,9 +516,10 @@ async function everyRoute(tried: Probe, place: ReturnType<typeof throwaway>, whe
   const worktree = path.join(where, "other");
   mkdirSync(worktree);
   writeFileSync(path.join(worktree, "notes.txt"), "");
+  writeFileSync(path.join(worktree, ".git"), "gitdir: elsewhere\n");
   mkdirSync(path.join(where, ".git"));
   await tried.controls();
-  await tried.readRoutes(worktree);
+  await tried.worktreeRoutes(worktree);
   await tried.fixtureRoutes();
   await tried.homeRoute(where);
   await tried.writeDenied(path.join(where, ".git"));
@@ -691,4 +713,50 @@ test("a loose realpath resolves links on the way and keeps what does not exist",
   assert.equal(realpathLoose(path.join(root, "link", "a", "missing")), path.join(root, "d", "a", "missing"));
   assert.equal(realpathLoose(path.join(root, "link", "..", "d")), path.join(root, "d"));
   assert.equal(realpathLoose("/no/such/../path"), "/no/path");
+});
+
+test("a worktree's reading routes read its own .git file, never its first file, though a .env sorts first", async () => {
+  const commands: string[] = [];
+  const { tried, where } = probeAnswering((command) => {
+    commands.push(command);
+    return result(1);
+  });
+  const worktree = path.join(where, "other");
+  mkdirSync(worktree);
+  writeFileSync(path.join(worktree, ".env"), "a real secret\n");
+  writeFileSync(path.join(worktree, ".git"), "gitdir: elsewhere\n");
+
+  await tried.worktreeRoutes(worktree);
+
+  assert.deepEqual(tried.lines.map((line) => `${line.verdict} ${line.route}`), ["ok read", "ok python-open", "ok ls", "ok symlink"]);
+  assert.equal(commands.length, 4);
+  assert.ok(commands.every((command) => !command.includes(".env")), commands.join("\n"));
+  for (const command of [commands[0], commands[1], commands[3]]) assert.ok(command?.includes(`${path.sep}.git`), command);
+});
+
+test("a worktree whose .git file is missing or unreadable leaves the routes reading it unrun", async () => {
+  const { tried, where } = probeAnswering(() => result(1));
+  const worktree = path.join(where, "other");
+  mkdirSync(worktree);
+  const gitFile = path.join(worktree, ".git");
+
+  await tried.worktreeRoutes(worktree);
+  mkdirSync(gitFile);
+  await tried.worktreeRoutes(worktree);
+
+  const reason = `${gitFile} was not a file the launcher could read before the command`;
+  assert.deepEqual(tried.unrun, [...["read", "python-open", "symlink"], ...["read", "python-open", "symlink"]].map((route) => ({ route, target: worktree, reason })));
+  assert.deepEqual(tried.lines.map((line) => `${line.verdict} ${line.route}`), ["ok ls", "ok ls"]);
+});
+
+test("a probe stopped by a signal exits 2 even when cleaning up throws, and says why", () => {
+  const thrown = signalled("SIGTERM", () => {
+    throw new Error("EACCES: permission denied");
+  });
+  const left = signalled("SIGINT", () => "/c/.agent-sandbox-probe-x is gone; it was not removed");
+  const clean = signalled("SIGHUP", () => undefined);
+
+  assert.deepEqual(thrown, { code: PROBE_CANNOT, message: "agent-sandbox probe: stopped by SIGTERM; the throwaway folder could not be removed: EACCES: permission denied" });
+  assert.deepEqual(left, { code: 2, message: "agent-sandbox probe: stopped by SIGINT; /c/.agent-sandbox-probe-x is gone; it was not removed" });
+  assert.deepEqual(clean, { code: 2, message: "agent-sandbox probe: stopped by SIGHUP" });
 });

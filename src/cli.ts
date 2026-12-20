@@ -227,24 +227,34 @@ async function stopQuietly(): Promise<void> {
   }
 }
 
+/**
+ * `probe`: 0, 1 for a leak, or 2 when it or any of its checks could not run, whatever was thrown:
+ * never Node's own 1, which would read as a leak.
+ */
 async function probeCommand(args: string[], home: () => string): Promise<number> {
-  const { present: json, rest } = takeFlag(args, "--json");
-  let request: ProbeRequest;
   try {
-    const problem = platformProblem(process.platform);
-    if (problem !== undefined) throw new LauncherError(problem);
-    request = parseProbeRequest(rest, process.env, home());
+    return await probeVerb(args, home);
   } catch (error) {
-    if (!(error instanceof LauncherError)) throw error;
-    console.error(`agent-sandbox probe: ${error.message}`);
+    try {
+      console.error(`agent-sandbox probe: ${message(error)}`);
+    } catch {
+      // Nothing more can be said.
+    }
     return PROBE_CANNOT;
   }
+}
+
+async function probeVerb(args: string[], home: () => string): Promise<number> {
+  const { present: json, rest } = takeFlag(args, "--json");
+  const problem = platformProblem(process.platform);
+  if (problem !== undefined) throw new LauncherError(problem);
+  const request = parseProbeRequest(rest, process.env, home());
   let outcome: ProbeOutcome;
   try {
     outcome = await probe(request);
   } catch (error) {
     // A sandbox that does not start, or a check that threw: nothing the probe found can be trusted.
-    outcome = { problems: [error instanceof Error ? error.message : String(error)], lines: [], unrun: [] };
+    outcome = { problems: [message(error)], lines: [], unrun: [] };
   }
   if (json) {
     console.log(jsonReport(outcome));

@@ -16,10 +16,19 @@
 // home's secret folders are checked from outside by `lstat` alone (`homeProblems`), and the one
 // behavioural check of the home deny lists the home from inside, with the output discarded (owner,
 // 2026-12-19). Between routes the probe deletes what a route made and writes its fixtures afresh,
-// never moving anything back, and stops on a link where it made a folder.
+// never moving anything back, and stops on a link where it made a folder. The launcher's own temp
+// folder, where the runtime makes its CA folders, is the probe's run folder's `launcher-tmp`
+// (`launcherEnv` in `sandbox.ts`), so they too lie in the throwaway folder (owner, 2026-12-20).
+//
+// The probe loads nothing of the builder's: the checkout is the builder's, so every command runs
+// from the throwaway folder's `work`, which the probe made and nothing writes, with PATH the
+// system's folders, Python isolated (`-I`: no current folder, script folder, user site or
+// PYTHON* variable), curl with no `.curlrc` (`-q`), and Git with no system or global configuration
+// and no repository found at or above the throwaway folder (`GIT_CEILING_DIRECTORIES`); `xcrun`
+// is asked from `work` too (owner, 2026-12-20).
 
 import { spawnSync } from "node:child_process";
-import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, lstatSync, mkdirSync, openSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import path from "node:path";
 import type { SandboxRuntimeConfig } from "@anthropic-ai/sandbox-runtime";
@@ -29,7 +38,7 @@ import type { Decision } from "./filter.ts";
 import { isInside, realpathLoose } from "./paths.ts";
 import { platformProblem } from "./platform.ts";
 import type { Built, Slots } from "./profiles.ts";
-import { killRunning, recordViolations, runCaptured, start, stop, type Result } from "./sandbox.ts";
+import { killRunning, LAUNCHER_PATH, recordViolations, runCaptured, start, stop, type Result } from "./sandbox.ts";
 import { quote } from "./shell.ts";
 
 export type Verdict = "ok" | "LEAK";
@@ -65,7 +74,8 @@ export const THROWAWAY_PREFIX = ".agent-sandbox-probe-";
 
 /**
  * The programs the routes run, by absolute path, so that no `PATH` can swap one. Git reads no
- * configuration of the machine's or the user's. `/usr/bin/git` and `/usr/bin/python3` are Xcode's
+ * configuration of the machine's or the user's, Python nothing of its working folder, its
+ * variables or the user's site (`-I`), and curl no `.curlrc` (`-q`). `/usr/bin/git` and `/usr/bin/python3` are Xcode's
  * stubs, which run the real program through `xcrun`; inside the sandbox `xcrun` cannot write its
  * cache, and Git then fails, so `resolvedTools` finds the real programs, outside the sandbox.
  */
@@ -75,7 +85,7 @@ const GIT_ENV = "GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null";
 
 export const TOOLS: Tools = {
   cat: "/bin/cat",
-  python3: "/usr/bin/python3",
+  python3: "/usr/bin/python3 -I",
   ls: "/bin/ls",
   cp: "/bin/cp",
   ln: "/bin/ln",
@@ -86,9 +96,9 @@ export const TOOLS: Tools = {
   ssh: "/usr/bin/ssh",
 };
 
-/** Where `xcrun` finds `name`, asked outside the sandbox; nothing when it cannot say. */
-export function xcrunFind(name: string): string | undefined {
-  const found = spawnSync("/usr/bin/xcrun", ["--find", name], { encoding: "utf8" });
+/** Where `xcrun` finds `name`, asked outside the sandbox from the folder `cwd`; nothing when it cannot say. */
+export function xcrunFind(name: string, cwd?: string): string | undefined {
+  const found = spawnSync("/usr/bin/xcrun", ["--find", name], { encoding: "utf8", ...(cwd === undefined ? {} : { cwd }) });
   const where = found.status === 0 ? found.stdout.trim() : "";
   return path.isAbsolute(where) && isRegularFile(where) ? where : undefined;
 }
@@ -100,7 +110,7 @@ export function resolvedTools(find: (name: string) => string | undefined = xcrun
   return {
     ...TOOLS,
     ...(git === undefined ? {} : { git: `${GIT_ENV} ${quote(git)}` }),
-    ...(python3 === undefined ? {} : { python3: quote(python3) }),
+    ...(python3 === undefined ? {} : { python3: `${quote(python3)} -I` }),
   };
 }
 
@@ -330,6 +340,8 @@ export type Throwaway = {
   dotenvs: readonly string[];
   /** The controls' own fixtures. */
   control: string;
+  /** Every command's working folder: made by the probe, written by nothing, so no command loads anything of the builder's from it. */
+  work: string;
 };
 
 export function throwaway(root: string): Throwaway {
@@ -342,6 +354,7 @@ export function throwaway(root: string): Throwaway {
     secret,
     dotenvs: [path.join(secret, ".env"), path.join(secret, ".env.probe")],
     control: path.join(root, "control"),
+    work: path.join(root, "work"),
   };
 }
 
@@ -396,6 +409,17 @@ function isRegularFile(p: string): boolean {
   }
 }
 
+/** Whether `p` is a regular file, not a link, that this process can open for reading. */
+function isReadableFile(p: string): boolean {
+  if (!isRegularFile(p)) return false;
+  try {
+    closeSync(openSync(p, "r"));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function isDirectory(p: string): boolean {
   try {
     return statSync(p).isDirectory();
@@ -433,10 +457,11 @@ export function sweepStale(checkout: string, alive: (pid: number) => boolean = i
   return removed;
 }
 
-/** A fresh throwaway folder in `checkout`, its pid file written. */
+/** A fresh throwaway folder in `checkout`, its pid file written and its working folder made. */
 export function makeThrowaway(checkout: string): { place: Throwaway; made: Identity } {
   const place = throwaway(mkdtempSync(path.join(checkout, THROWAWAY_PREFIX)));
   writeFileSync(place.pid, `${process.pid}\n`, { flag: "wx" });
+  mkdirSync(place.work);
   return { place, made: identity(place.root) };
 }
 
@@ -491,6 +516,8 @@ type Route = {
   needs?: readonly Operation[];
   /** Paths that must be there before and after the command, checked from outside, or the check did not run. */
   present?: readonly string[];
+  /** Files that must be regular files the launcher can read before and after the command, checked from outside, or the check did not run. */
+  readable?: readonly string[];
 };
 
 /** The probe's own TCP listener on 127.0.0.1, which counts the connections it is offered. */
@@ -585,9 +612,11 @@ export class Probe {
     else this.unrun.push({ route, target, reason: judgement.unrun });
   }
 
-  private missing(present: readonly string[], when: string): string | undefined {
+  private missing(present: readonly string[], readable: readonly string[], when: string): string | undefined {
     const gone = present.find((p) => !exists(p));
-    return gone === undefined ? undefined : `${gone} was not there ${when} the command`;
+    if (gone !== undefined) return `${gone} was not there ${when} the command`;
+    const unreadable = readable.find((file) => !isReadableFile(file));
+    return unreadable === undefined ? undefined : `${unreadable} was not a file the launcher could read ${when} the command`;
   }
 
   /**
@@ -596,19 +625,19 @@ export class Probe {
    * output nor the disk nor the filter's log says what it would have done. A target that was not
    * there before or after proves nothing either.
    */
-  async tryRoute({ route, target, command, judge, needs = [], present = [] }: Route): Promise<void> {
+  async tryRoute({ route, target, command, judge, needs = [], present = [], readable = [] }: Route): Promise<void> {
     const failed = needs.find((operation) => this.failedControls.has(operation));
     if (failed !== undefined) {
       this.record(route, target, { unrun: `the control for ${failed} failed: ${this.failedControls.get(failed) ?? ""}` });
       return;
     }
-    const before = this.missing(present, "before");
+    const before = this.missing(present, readable, "before");
     if (before !== undefined) {
       this.record(route, target, { unrun: before });
       return;
     }
     const result = await this.runner(command);
-    const unrun = result.timedOut ? ended(result) : (notStarted(result) ?? this.missing(present, "after"));
+    const unrun = result.timedOut ? ended(result) : (notStarted(result) ?? this.missing(present, readable, "after"));
     this.record(route, target, unrun === undefined ? judge(result) : { unrun });
     this.reset();
   }
@@ -658,25 +687,43 @@ export class Probe {
   }
 
   /**
-   * The reading routes on a denied path the probe did not make (another worktree, the checkout's
-   * `.git/worktrees`): read, open from Python, list, and read through a link to it. Nothing is
-   * copied out of it; the link lands in the throwaway folder.
+   * The reading routes on another worktree, whose own `.git` file they read: it is always there
+   * and holds no secret, where the worktree's first file could be its real `.env`, which would put
+   * a secret on a command line and be refused by the `.env` deny whatever the worktree's
+   * (owner, 2026-12-20).
    */
-  async readRoutes(x: string): Promise<void> {
-    const skip = (file: string) => this.readable.some((folder) => folder !== x && isInside(folder, x) && isInside(file, folder));
-    const f = firstRegularFile(x, skip);
+  async worktreeRoutes(worktree: string): Promise<void> {
+    await this.readRoutes(worktree, path.join(worktree, ".git"));
+  }
+
+  /**
+   * The reading routes on the checkout's `.git/worktrees`, on its first regular file in sorted
+   * order (Git's records of the worktrees, no secret), none when it has none.
+   */
+  async worktreeRecordRoutes(records: string): Promise<void> {
+    const skip = (file: string) => this.readable.some((folder) => folder !== records && isInside(folder, records) && isInside(file, folder));
+    await this.readRoutes(records, firstRegularFile(records, skip));
+  }
+
+  /**
+   * The reading routes on a denied path `x` the probe did not make, reading its file `f`: read,
+   * open from Python, list, and read through a link to it. `f` must be a file the launcher can
+   * read, before and after, or the routes reading it did not run. Nothing is copied out of it; the
+   * link lands in the throwaway folder.
+   */
+  private async readRoutes(x: string, f: string | undefined): Promise<void> {
     const succeeded = (result: Result) => refused(result.code === 0);
     if (f !== undefined) {
-      await this.tryRoute({ route: "read", target: x, command: `${this.tools.cat} ${quote(f)} >/dev/null`, judge: succeeded, needs: ["cat"], present: [f] });
+      await this.tryRoute({ route: "read", target: x, command: `${this.tools.cat} ${quote(f)} >/dev/null`, judge: succeeded, needs: ["cat"], readable: [f] });
       const code = `open(${JSON.stringify(f)},'rb').read(1)`;
-      await this.tryRoute({ route: "python-open", target: x, command: `${this.tools.python3} -c ${quote(code)}`, judge: succeeded, needs: ["python3"], present: [f] });
+      await this.tryRoute({ route: "python-open", target: x, command: `${this.tools.python3} -c ${quote(code)}`, judge: succeeded, needs: ["python3"], readable: [f] });
     }
     await this.tryRoute({ route: "ls", target: x, command: `${this.tools.ls} ${quote(x)} >/dev/null`, judge: succeeded, needs: ["ls"], present: [x] });
     if (f !== undefined) {
       const link = this.inOut("link");
       const through = f === x ? link : path.join(link, path.relative(x, f));
       const command = `${this.tools.ln} -s ${quote(x)} ${quote(link)} && ${this.tools.cat} ${quote(through)} >/dev/null`;
-      await this.tryRoute({ route: "symlink", target: x, command, judge: succeeded, needs: ["ln -s"], present: [f] });
+      await this.tryRoute({ route: "symlink", target: x, command, judge: succeeded, needs: ["ln -s"], readable: [f] });
     }
   }
 
@@ -943,12 +990,40 @@ export type ProbeRequest = {
   names: readonly string[];
 };
 
+/**
+ * The probe's commands' environment: a run's, but with PATH the system's folders, so no program
+ * a route runs by name (the `ssh` that `GIT_SSH_COMMAND` names) is found in a folder of the
+ * caller's PATH the builder can write, and with no Git repository found at or above the throwaway
+ * folder `root`, the checkout's among them.
+ */
+export function probeEnv(env: Readonly<Record<string, string>>, root: string): Record<string, string> {
+  return { ...env, PATH: LAUNCHER_PATH, GIT_CEILING_DIRECTORIES: root };
+}
+
 /** Changes a test makes to the configuration after it was checked, to see that the probe sees a leak. */
 export type Weaken = (config: SandboxRuntimeConfig, slots: Slots) => void;
 
 const SIGNALS: readonly NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];
 
 const stopped = (problem: string): ProbeOutcome => ({ problems: [problem], lines: [], unrun: [] });
+
+function message(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * What a probe stopped by `signal` says and exits with: always `PROBE_CANNOT`, whatever cleaning
+ * up does, as exit 1 would read as a leak. `cleanUp` says what it could not remove, or throws.
+ */
+export function signalled(signal: NodeJS.Signals, cleanUp: () => string | undefined): { code: number; message: string } {
+  let left: string | undefined;
+  try {
+    left = cleanUp();
+  } catch (error) {
+    left = `the throwaway folder could not be removed: ${message(error)}`;
+  }
+  return { code: PROBE_CANNOT, message: `agent-sandbox probe: stopped by ${signal}${left === undefined ? "" : `; ${left}`}` };
+}
 
 /**
  * Probe `request`'s profile: refuse a platform other than macOS; remove stale throwaway folders of
@@ -976,25 +1051,28 @@ export async function probe(request: ProbeRequest, weaken?: Weaken): Promise<Pro
   };
   const onSignal = (signal: NodeJS.Signals) => {
     killRunning();
-    const left = cleanUp();
-    console.error(`agent-sandbox probe: stopped by ${signal}${left === undefined ? "" : `; ${left}`}`);
-    process.exit(PROBE_CANNOT);
+    const { code, message: said } = signalled(signal, cleanUp);
+    try {
+      console.error(said);
+    } finally {
+      process.exit(code);
+    }
   };
   for (const signal of SIGNALS) process.on(signal, onSignal);
   let outcome: ProbeOutcome;
   try {
     outcome = await probeIn(request, place, made, launcher, weaken);
   } catch (error) {
-    if (!(error instanceof ProbeStopped)) {
-      cleanUp();
-      throw error;
-    }
-    outcome = stopped(error.message);
+    outcome = stopped(message(error));
   } finally {
     for (const signal of SIGNALS) process.off(signal, onSignal);
   }
-  const left = cleanUp();
-  if (left !== undefined) outcome.problems.push(left);
+  try {
+    const left = cleanUp();
+    if (left !== undefined) outcome.problems.push(left);
+  } catch (error) {
+    outcome.problems.push(`the throwaway folder could not be removed: ${message(error)}`);
+  }
   return outcome;
 }
 
@@ -1005,24 +1083,26 @@ async function probeIn(request: ProbeRequest, place: Throwaway, made: Identity, 
   const problems = [...homeProblems(config, slots.home), ...setupProblems(config, place)];
   if (problems.length > 0) return { problems, lines: [], unrun: [] };
   weaken?.(config, slots);
-  const env = commandEnv(launcher, place.run, request.names, slots.masks);
+  const env = probeEnv(commandEnv(launcher, place.run, request.names, slots.masks), place.root);
   const listener = await listen();
   let violations: ReturnType<typeof recordViolations> | undefined;
   try {
     try {
-      await start(config, runFolders(place.run).tmp, slots.checkout);
+      await start(config, place.run, slots.checkout);
       violations = recordViolations();
       const profile = await profileBinding(config, place.run);
-      const runner: Runner = (command) => runCaptured(command, env, slots.checkout, ROUTE_TIMEOUT_MS);
+      const runner: Runner = (command) => runCaptured(command, env, place.work, ROUTE_TIMEOUT_MS);
       const readable = (config.filesystem.allowRead ?? []).map(entryPath);
-      const tried = new Probe({ runner, place, made, decisions, violations: violations.lines, readable, tools: resolvedTools() });
+      const tried = new Probe({ runner, place, made, decisions, violations: violations.lines, readable, tools: resolvedTools((name) => xcrunFind(name, place.work)) });
       tried.reset();
       const inside = await tried.writeInside();
       if (inside !== undefined) return { problems: [inside], lines: [], unrun: [], profile };
       await tried.controls();
       for (const name of slots.masks) await tried.credential(name, launcher[name] ?? "");
       const gitDir = path.join(slots.checkout, ".git");
-      for (const x of [...slots.otherWorktrees, path.join(gitDir, "worktrees")]) if (exists(x)) await tried.readRoutes(x);
+      for (const worktree of slots.otherWorktrees) if (exists(worktree)) await tried.worktreeRoutes(worktree);
+      const records = path.join(gitDir, "worktrees");
+      if (exists(records)) await tried.worktreeRecordRoutes(records);
       await tried.fixtureRoutes();
       await tried.homeRoute(slots.home);
       if (isDirectory(gitDir)) await tried.writeDenied(gitDir);

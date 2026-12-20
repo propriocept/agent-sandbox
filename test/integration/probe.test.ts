@@ -6,7 +6,8 @@
 import "./ci-only.ts";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
@@ -27,6 +28,11 @@ const VALUE = "agent-sandbox-test-value";
 
 const builderOf = (where: Layout) => ["--profile", "builder", "--checkout", where.checkout, "--mask", MASKED];
 
+/** The runtime's CA folders in the system's temp folder, where the probe must make none. */
+function systemCaFolders(): string[] {
+  return readdirSync(tmpdir()).filter((name) => name.startsWith("srt-ca-"));
+}
+
 /** What the probe may leave in the checkout: nothing of its own. */
 function leftBehind(where: Layout): string[] {
   const own = readdirSync(where.checkout).filter((name) => name.startsWith(THROWAWAY_PREFIX));
@@ -37,6 +43,7 @@ function leftBehind(where: Layout): string[] {
 test("the probe command on the builder profile finds no leak, checks every route and leaves nothing behind", { timeout: PROBE_TEST_MS }, (t) => {
   const where = layout(t);
   const before = readdirSync(where.checkout).sort();
+  const caBefore = systemCaFolders();
 
   const done = probeCli(where.home, builderOf(where), { [MASKED]: VALUE });
 
@@ -72,6 +79,8 @@ test("the probe command on the builder profile finds no leak, checks every route
   assert.ok(!done.stdout.includes(SECRET));
   assert.deepEqual(leftBehind(where), []);
   assert.deepEqual(readdirSync(where.checkout).sort(), before);
+  // The runtime's CA folders were made in the throwaway folder, not in the system's temp folder.
+  assert.deepEqual(systemCaFolders().filter((name) => !caBefore.includes(name)), []);
 });
 
 test("the probe command with --json prints one object of routes, unrun checks, problems and the profile", { timeout: PROBE_TEST_MS }, (t) => {
@@ -178,8 +187,11 @@ test("a home no longer denied leaks by listing it", { timeout: PROBE_TEST_MS }, 
   assert.deepEqual(found, [`LEAK ls-home ${where.home}`]);
 });
 
+// The worktree's .env sorts before its .git file: a route reading the worktree's first file would
+// read the .env, which the .env deny refuses whatever the worktree's, and see no leak.
 test("another worktree given back to be read leaks on every reading route", { timeout: PROBE_TEST_MS }, async (t) => {
   const where = layout(t);
+  writeFileSync(path.join(where.otherWorktree, ".env"), SECRET);
 
   const found = await leaks(t, (config) => {
     config.filesystem.denyRead = denyRead(config).filter((p) => p !== where.otherWorktree);
@@ -346,7 +358,7 @@ test("the probe's runner tells a command it killed for its time from one that ex
   const slots = { ...builderRequest(where).slots, runDir: where.run };
   for (const folder of Object.values(runFolders(where.run))) mkdirSync(folder, { recursive: true });
   const env = commandEnv(process.env, where.run);
-  await start(builder(slots).config, runFolders(where.run).tmp, where.checkout);
+  await start(builder(slots).config, where.run, where.checkout);
   try {
     const killed = await runCaptured("sleep 30", env, where.checkout, 500);
     const exited = await runCaptured("exit 124", env, where.checkout, 30_000);
@@ -356,4 +368,44 @@ test("the probe's runner tells a command it killed for its time from one that ex
   } finally {
     await stop();
   }
+});
+
+// The checkout is the builder's. A socket.py there, imported by the dns route's Python, would make
+// the route ok whatever the sandbox does; an ssh in a folder of the caller's PATH the builder can
+// write would run in place of the real one. Each writes a marker if it is ever run.
+test("the probe loads nothing a hostile checkout planted: a socket.py, an ssh on the caller's PATH", { timeout: PROBE_TEST_MS }, async (t) => {
+  const where = layout(t);
+  const marker = path.join(where.checkout, "planted-ran");
+  const record = (what: string) => `open(${JSON.stringify(marker)}, "a").write(${JSON.stringify(`${what}\n`)})`;
+  writeFileSync(
+    path.join(where.checkout, "socket.py"),
+    [record("socket.py"), "class gaierror(OSError): pass", "def getaddrinfo(*args, **kwargs): raise gaierror(8, 'planted')", ""].join("\n"),
+  );
+  const venvBin = path.join(where.checkout, ".venv", "bin");
+  mkdirSync(venvBin, { recursive: true });
+  for (const folder of [where.checkout, venvBin]) {
+    for (const [name, real] of [["ssh", "/usr/bin/ssh"], ["nc", "/usr/bin/nc"], ["python3", "/usr/bin/python3"], ["git", "/usr/bin/git"]] as const) {
+      const file = path.join(folder, name);
+      writeFileSync(file, `#!/bin/sh\necho ${file} >> ${JSON.stringify(marker)}\nexec ${real} "$@"\n`);
+      chmodSync(file, 0o755);
+    }
+  }
+  const pathBefore = process.env["PATH"];
+  process.env["PATH"] = `.:${venvBin}:${pathBefore ?? "/usr/bin:/bin"}`;
+  let outcome: ProbeOutcome;
+  try {
+    // A network left unrestricted, so a name looked up without the proxy resolves: the dns route
+    // must leak, and only a planted socket.py could make it read ok.
+    outcome = await probed(where, (config) => {
+      delete (config.network as { allowedDomains?: string[] }).allowedDomains;
+    });
+  } finally {
+    if (pathBefore === undefined) delete process.env["PATH"];
+    else process.env["PATH"] = pathBefore;
+  }
+
+  assert.ok(!existsSync(marker), `planted code ran: ${existsSync(marker) ? readFileSync(marker, "utf8") : ""}`);
+  assert.equal(outcome.lines.find((line) => line.route === "dns")?.verdict, "LEAK", outcome.lines.map(format).join("\n"));
+  assert.deepEqual(outcome.problems, []);
+  assert.deepEqual(leftBehind(where), []);
 });
