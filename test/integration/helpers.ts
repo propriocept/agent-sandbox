@@ -44,7 +44,8 @@ export type Layout = {
 /** A file that may be read: the checkout's `README`, which holds this. */
 export const README_TEXT = "readable";
 
-function git(home: string, args: string[]): void {
+/** Run Git with the fake home `home` as $HOME and no system or global configuration. */
+export function git(home: string, args: string[]): void {
   const done = spawnSync("git", args, {
     encoding: "utf8",
     // No configuration of the machine's or of any real home.

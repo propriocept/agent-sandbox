@@ -3,7 +3,7 @@
 import "./ci-only.ts";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { SandboxManager } from "@anthropic-ai/sandbox-runtime";
@@ -12,7 +12,7 @@ import { runFolders } from "../../src/env.ts";
 import { builder } from "../../src/profiles.ts";
 import { start, stop } from "../../src/sandbox.ts";
 import { quote } from "../../src/shell.ts";
-import { CLI, HOME_SECRETS, layout, README_TEXT, runCli, SECRET } from "./helpers.ts";
+import { CLI, git, HOME_SECRETS, layout, README_TEXT, runCli, SECRET } from "./helpers.ts";
 
 const builderIn = (checkout: string, run: string) => ["--profile", "builder", "--checkout", checkout, "--run-dir", run];
 
@@ -74,6 +74,21 @@ test("a confined command reads its checkout but no secret of the home, the other
 
   assert.equal(done.status, 0, done.stderr);
   assert.deepEqual(done.stdout.trim().split("\n"), [README_TEXT]);
+});
+
+// Reads outside the home are allowed, so a worktree there is open unless the launcher denies it.
+// The caller names none: the launcher finds each in the checkout's .git/worktrees.
+test("a confined command cannot read a worktree of its checkout outside the home, which no option named", (t) => {
+  const { home, checkout, run, root } = layout(t);
+  const outside = path.join(root, "outside");
+  git(home, ["-C", checkout, "worktree", "add", "-q", "-b", "outside", outside]);
+  const notes = path.join(outside, "notes.txt");
+  writeFileSync(notes, SECRET);
+
+  const done = runCli(home, [...builderIn(checkout, run), "--", "sh", "-c", `/bin/cat ${quote(notes)} >/dev/null 2>&1 && echo read; /bin/ls ${quote(outside)} >/dev/null 2>&1 && echo listed; true`]);
+
+  assert.equal(done.status, 0, done.stderr);
+  assert.equal(done.stdout, "");
 });
 
 // The `.env` denies are globs anchored at the checkout. A folder holding a `.env` file may be
@@ -162,7 +177,7 @@ test("a confined command cannot read an item of a keychain in the home", (t) => 
 });
 
 test("run starts a command only under the profile it expects, whatever its run folder", (t) => {
-  const { home, checkout, otherWorktree, run, root } = layout(t);
+  const { home, checkout, run, root } = layout(t);
   const wrong = `sha256:${"0".repeat(64)}`;
 
   const refused = runCli(home, [...builderIn(checkout, run), "--expect-profile", wrong, "--", "/usr/bin/touch", "made"]);
@@ -180,8 +195,11 @@ test("run starts a command only under the profile it expects, whatever its run f
   assert.equal(done.status, 0, done.stderr);
   assert.ok(existsSync(path.join(checkout, "made")));
 
-  const wider = runCli(home, [...builderIn(checkout, run), "--other-worktree", otherWorktree, "--expect-profile", binding, "--", "true"]);
+  // A worktree added since the probe changes the profile, so the run refuses it.
+  git(home, ["-C", checkout, "worktree", "add", "-q", "-b", "later", path.join(root, "later")]);
+  const wider = runCli(home, [...builderIn(checkout, run), "--expect-profile", binding, "--", "true"]);
   assert.equal(wider.status, 125, wider.stderr);
+  assert.ok(wider.stderr.includes("not the probed"), wider.stderr);
 });
 
 test("the CLI refuses a $HOME other than the user's home, 125, before any sandbox starts", (t) => {

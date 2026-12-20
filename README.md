@@ -17,19 +17,18 @@ This repository is that boundary's configuration, its launcher and its tests. It
 
 ```
 agent-sandbox run --profile builder --checkout <dir> --run-dir <dir>
-    [--tool-dir <dir>]... [--other-worktree <dir>]... [--mask <NAME>]... [--env <NAME>]...
+    [--tool-dir <dir>]... [--mask <NAME>]... [--env <NAME>]...
     [--expect-profile <sha256:...>] -- <command...>
 ```
 
 - `--checkout`: the agent's working tree, which it may read and write. Its `.git` must be a folder (not a linked worktree), and the agent may read it but never write it.
 - `--run-dir`: the run's own folder, which it may read and write. The command's `HOME`, `TMPDIR` and cache are made inside it.
 - `--tool-dir`: a folder of programs the command runs, which it may read. Never the home, a folder above it, or `/`.
-- `--other-worktree`: another worktree of the same repository, which it may not read.
 - `--mask NAME`: a variable copied from the launcher's environment, which the command sees as a placeholder. The sandbox's proxy puts the real value back only in requests to the model API.
 - `--env NAME`: a variable copied from the launcher's environment as it is.
 - `--expect-profile sha256:<hex>`: the profile binding a probe printed. `run` hashes the Seatbelt profile and the configuration it started the sandbox with and runs the command only if the two match.
 
-The home the profile denies is the user's, from the user database, never `$HOME`; a `$HOME` that names another folder is refused. The command runs in the checkout, and so does the launcher while the sandbox is up: the runtime derives some write denies from the launcher's working folder (see the design decisions). `run` exits with the command's own exit code, or with 125 and one line on stderr when the launcher itself fails (a platform other than macOS, a `$HOME` other than the user's home, a bad option, a run folder it cannot make, a sandbox that does not start, or a profile other than the one `--expect-profile` names).
+The checkout's other worktrees are denied, each found by the launcher in `<checkout>/.git/worktrees`; no option names one. The home the profile denies is the user's, from the user database, never `$HOME`; a `$HOME` that names another folder is refused. The command runs in the checkout, and so does the launcher while the sandbox is up: the runtime derives some write denies from the launcher's working folder (see the design decisions). `run` exits with the command's own exit code, or with 125 and one line on stderr when the launcher itself fails (a platform other than macOS, a `$HOME` other than the user's home, a bad option, a run folder it cannot make, a sandbox that does not start, or a profile other than the one `--expect-profile` names).
 
 Run it from a clone with `node src/cli.ts`, after `npm ci --ignore-scripts`.
 
@@ -66,6 +65,7 @@ Sources: **Plan** is `docs/research/2026-12-19-agent-sandbox-plan.md` and **Reco
 - **The home comes from the user database.** A launcher started with another `$HOME` would deny that folder and leave the real home readable, so the home is `os.userInfo().homedir` and a `$HOME` naming another folder is refused (Fable's review of the probe, R11; owner, 2026-12-19). The integration tests, which need a fake home, run the CLI through `test/integration/cli-at-fake-home.ts`, the one entry that takes the home from `$HOME`.
 - **The launcher works from the checkout while the sandbox is up.** The runtime write-denies, in its process's working folder and beneath it, Git hooks and configuration, shell profiles, `.gitconfig`, `.gitmodules`, `.ripgreprc`, `.mcp.json`, `.vscode`, `.idea`, `.claude/commands` and `.claude/agents`. Anchored at the checkout, they cover the command's own tree whoever started the launcher where, and a probe and a run of the same checkout get the same profile (Fable's review of the probe, R12). So a command cannot write those files in its checkout.
 - **A run can be bound to a probe.** The library writes the configuration's paths into the Seatbelt profile, built in memory for each command, so a check on one machine says nothing of another's paths (Fable's review of the probe). The binding is a SHA-256 of that profile text, from `wrapWithSandbox()`, and of the configuration as data; the log tag, the proxy ports, the random name of the runtime's CA folder (`srt-ca-XXXXXX`, made afresh for each start and readable in the profile) and the run folder, which differ between two starts of the same profile, are normalised away. `run --expect-profile` refuses, 125, a sandbox whose binding differs (owner, 2026-12-19).
+- **The launcher finds the other worktrees itself.** Reads outside the home are allowed (above), so a worktree outside it, say in `/tmp` or on `/Volumes`, would be readable unless denied. A caller-named list (`--other-worktree`, as first built) left such a worktree open when the caller forgot one, and nothing would notice. So the launcher reads each `<checkout>/.git/worktrees/<name>/gitdir` before the sandbox starts and denies the folder it names, with links resolved, and refuses, 125, when a record cannot be read. A worktree added after a probe changes the profile, so its binding no longer matches (owner, 2026-12-20). A copy made with `git clone` rather than `git worktree add` is unknown to the checkout's Git and is not found: keep such copies inside the home.
 - **Exit 125 for the launcher's own failure.** Any other code is the command's own, so a caller can tell a failing command from a sandbox that did not start (Plan, section 3).
 - **macOS only, tested on GitHub's macOS runners.** Linux is out of scope for now (Plan, section 6). `run` refuses another platform with 125 rather than start a sandbox whose profile nobody has checked there.
 

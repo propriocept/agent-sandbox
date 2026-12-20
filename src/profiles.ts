@@ -18,6 +18,7 @@ export type Slots = {
   checkout: string;
   runDir: string;
   toolDirs: readonly string[];
+  /** The checkout's linked worktrees, which the launcher finds in `<checkout>/.git/worktrees`. */
   otherWorktrees: readonly string[];
   /** Variables seen inside as a placeholder; the proxy puts the value back only for the model API. */
   masks: readonly string[];

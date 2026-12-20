@@ -46,6 +46,19 @@ for (const [why, args] of [
   });
 }
 
+test("a run request denies the checkout's own worktrees, found in its .git, and takes none from the caller", () => {
+  const { root, checkout, run } = layout();
+  const record = path.join(checkout, ".git", "worktrees", "other");
+  mkdirSync(record, { recursive: true });
+  writeFileSync(path.join(record, "gitdir"), `${path.join(root, "other", ".git")}\n`);
+  const args = ["--profile", "builder", "--checkout", checkout, "--run-dir", run];
+
+  assert.deepEqual(parseRequest(args, {}, ELSEWHERE).slots.otherWorktrees, [path.join(root, "other")]);
+  assert.throws(() => parseRequest([...args, "--other-worktree", root], {}, ELSEWHERE), UsageError);
+  writeFileSync(path.join(record, "gitdir"), "");
+  assert.throws(() => parseRequest(args, {}, ELSEWHERE), (error: Error) => error instanceof LauncherError && !(error instanceof UsageError));
+});
+
 test("a request naming the home as a tool folder is a usage error naming it", () => {
   const { home, checkout, run } = layout();
 

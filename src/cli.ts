@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // agent-sandbox run --profile <name> --checkout <dir> --run-dir <dir>
-//     [--tool-dir <dir>]... [--other-worktree <dir>]... [--mask <NAME>]... [--env <NAME>]...
+//     [--tool-dir <dir>]... [--mask <NAME>]... [--env <NAME>]...
 //     [--expect-profile <sha256:...>] -- <command...>
 //
 // `run` exits with the command's own code, or 125 with one line on stderr when the launcher
@@ -17,6 +17,7 @@ import { platformProblem } from "./platform.ts";
 import { PROFILES, slotProblems, type Built, type Slots } from "./profiles.ts";
 import { runInherited, start, stop } from "./sandbox.ts";
 import { quoteAll } from "./shell.ts";
+import { otherWorktrees, WorktreeError } from "./worktrees.ts";
 
 export const LAUNCHER_FAILED = 125;
 
@@ -30,7 +31,6 @@ const SLOT_OPTIONS = {
   checkout: { type: "string" },
   "run-dir": { type: "string" },
   "tool-dir": { type: "string", multiple: true },
-  "other-worktree": { type: "string", multiple: true },
   mask: { type: "string", multiple: true },
   env: { type: "string", multiple: true },
   "expect-profile": { type: "string" },
@@ -85,7 +85,7 @@ export function parseRequest(args: string[], launcher: Readonly<Record<string, s
     checkout: resolved(values.checkout, "--checkout"),
     runDir: resolved(values["run-dir"], "--run-dir"),
     toolDirs: (values["tool-dir"] ?? []).map((dir) => resolved(dir, "--tool-dir")),
-    otherWorktrees: (values["other-worktree"] ?? []).map((dir) => resolved(dir, "--other-worktree")),
+    otherWorktrees: [],
     masks: values.mask ?? [],
   };
   const names = values.env ?? [];
@@ -93,6 +93,13 @@ export function parseRequest(args: string[], launcher: Readonly<Record<string, s
   const expectProfile = values["expect-profile"];
   if (expectProfile !== undefined && !BINDING.test(expectProfile)) problems.push(`--expect-profile ${expectProfile} is not sha256: and 64 hex digits`);
   if (problems.length > 0) throw new UsageError(problems.join("; "));
+  // Found from the checkout's own Git data, never named by the caller, so none can be left out.
+  try {
+    slots.otherWorktrees = otherWorktrees(slots.checkout);
+  } catch (error) {
+    if (error instanceof WorktreeError) throw new LauncherError(error.message);
+    throw error;
+  }
   return { profile, slots, names, command: positionals, ...(expectProfile === undefined ? {} : { expectProfile }) };
 }
 
