@@ -8,7 +8,7 @@
 // run folder it cannot make, a sandbox that does not start, a profile other than the one
 // `--expect-profile` names, or anything else that goes wrong before the command's code is known.
 
-import { mkdirSync, realpathSync } from "node:fs";
+import { lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { BINDING, profileBinding } from "./binding.ts";
 import { commandEnv, envProblems, runFolders } from "./env.ts";
@@ -103,15 +103,22 @@ export function parseRequest(args: string[], launcher: Readonly<Record<string, s
   return { profile, slots, names, command: positionals, ...(expectProfile === undefined ? {} : { expectProfile }) };
 }
 
-/** Make the run folder's home, temp folder and cache, raising a `LauncherError` when one cannot be made. */
+/**
+ * Make the run folder's home, temp folder, cache and the launcher's own temp folder, raising a
+ * `LauncherError` when one cannot be made. The command may write the run folder, and a caller may
+ * give the same one to several runs, so the launcher's temp folder must be a folder, not a link a
+ * command left there to send the launcher's own files elsewhere.
+ */
 export function makeRunFolders(runDir: string): void {
-  for (const folder of Object.values(runFolders(runDir))) {
+  const folders = runFolders(runDir);
+  for (const folder of Object.values(folders)) {
     try {
       mkdirSync(folder, { recursive: true });
     } catch (error) {
       throw new LauncherError(`cannot make ${folder}: ${message(error)}`);
     }
   }
+  if (!lstatSync(folders.launcherTmp).isDirectory()) throw new LauncherError(`${folders.launcherTmp} is not a folder`);
 }
 
 /**

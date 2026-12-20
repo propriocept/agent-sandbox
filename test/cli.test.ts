@@ -105,7 +105,18 @@ test("preparing a run makes the run folder's home, temp folder and cache", () =>
   const request = prepare(["--profile", "builder", "--checkout", checkout, "--run-dir", run, "--", "true"], {}, "darwin", atElsewhere);
 
   assert.deepEqual(request.command, ["true"]);
-  for (const folder of ["home", "tmp", "cache"]) assert.ok(existsSync(path.join(run, folder)), folder);
+  for (const folder of ["home", "tmp", "cache", "launcher-tmp"]) assert.ok(existsSync(path.join(run, folder)), folder);
+});
+
+test("a launcher temp folder that is a link, left by an earlier run's command, is the launcher's failure", () => {
+  const { root, checkout, run } = layout();
+  mkdirSync(path.join(root, "elsewhere"));
+  symlinkSync(path.join(root, "elsewhere"), path.join(run, "launcher-tmp"));
+
+  assert.throws(
+    () => prepare(["--profile", "builder", "--checkout", checkout, "--run-dir", run, "--", "true"], {}, "darwin", atElsewhere),
+    (error: unknown) => error instanceof LauncherError && error.message === `${path.join(run, "launcher-tmp")} is not a folder`,
+  );
 });
 
 test("a run folder whose home cannot be made is the launcher's failure, naming it", () => {
