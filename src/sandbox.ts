@@ -46,15 +46,17 @@ export function restoreEnv(env: Record<string, string | undefined>, before: Save
 
 /**
  * The launcher's own variables while the sandbox is up, for the run folder `runDir`: its PATH is
- * `LAUNCHER_PATH`; its TMPDIR, and so `os.tmpdir()`, is the run folder's `launcher-tmp`, where the
- * library makes the folders of its TLS-terminating CA (`srt-ca-XXXXXX`: a key, a certificate, a
- * trust bundle) and removes them on `stop`, so nothing of a start lies outside the run folder; and
- * CLAUDE_CODE_TMPDIR, from which the library sets the command's TMPDIR, is the run folder's `tmp`.
- * The command's own environment keeps the caller's PATH: build it (`commandEnv`) before `start`.
+ * `LAUNCHER_PATH`, and CLAUDE_CODE_TMPDIR, from which the library sets the command's TMPDIR, is
+ * the run folder's `tmp`. The command's own environment keeps the caller's PATH: build it
+ * (`commandEnv`) before `start`.
+ *
+ * Its own TMPDIR is left as it is, so the library makes the folders of its TLS-terminating CA
+ * (`srt-ca-XXXXXX`) and its proxy's Unix socket (`srt-mux-<pid>-<n>.sock`) in the system's temp
+ * folder, and removes them on `stop`: macOS limits a socket's path to 104 bytes, and a temp folder
+ * in a run folder in a checkout is too long for it.
  */
 export function launcherEnv(runDir: string): Record<string, string> {
-  const { tmp, launcherTmp } = runFolders(runDir);
-  return { PATH: LAUNCHER_PATH, TMPDIR: launcherTmp, CLAUDE_CODE_TMPDIR: tmp };
+  return { PATH: LAUNCHER_PATH, CLAUDE_CODE_TMPDIR: runFolders(runDir).tmp };
 }
 
 /** The shell the library runs the command with inside `sandbox-exec`, by path. */

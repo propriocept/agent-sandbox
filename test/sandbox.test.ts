@@ -16,13 +16,13 @@ test("the launcher's PATH is the system's folders only, while the command keeps 
   assert.equal(launcher["PATH"], ".:/work/app/.venv/bin:/usr/bin");
 });
 
-test("the launcher's own temp folder is in the run folder, apart from the command's", () => {
+test("the command's temp folder is the run folder's, and the launcher's own TMPDIR is left as it is", () => {
   const launcher: Record<string, string | undefined> = { TMPDIR: "/var/folders/xy/T/", PATH: "/usr/bin" };
   const command = commandEnv(launcher, "/tmp/run");
 
   const before = setEnv(launcher, launcherEnv("/tmp/run"));
 
-  assert.equal(launcher["TMPDIR"], "/tmp/run/launcher-tmp");
+  assert.equal(launcher["TMPDIR"], "/var/folders/xy/T/");
   assert.equal(launcher["CLAUDE_CODE_TMPDIR"], "/tmp/run/tmp");
   assert.equal(command["TMPDIR"], "/tmp/run/tmp");
   restoreEnv(launcher, before);
