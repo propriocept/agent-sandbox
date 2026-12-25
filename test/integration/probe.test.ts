@@ -541,6 +541,7 @@ test("a linked worktree's .git file no longer write-denied leaks, and is left as
     config.filesystem.denyWrite = (config.filesystem.denyWrite ?? []).filter((p) => p !== gitFile);
   });
 
-  assert.deepEqual(found, [`LEAK write-denied ${gitFile}`]);
+  // On Linux the runtime write-denies a `.git` file in its working folder itself, whatever the profile says.
+  assert.deepEqual(found, LINUX ? [] : [`LEAK write-denied ${gitFile}`]);
   assert.equal(readFileSync(gitFile, "utf8"), text);
 });

@@ -83,11 +83,11 @@ const ALWAYS_SET: readonly string[] = [
   "NO_PROXY", "no_proxy",
   "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy", "GRPC_PROXY", "grpc_proxy",
   "DOCKER_HTTP_PROXY", "DOCKER_HTTPS_PROXY", "FTP_PROXY", "ftp_proxy", "RSYNC_PROXY",
-  "GIT_CONFIG_PARAMETERS", "SRT_SSH_PROXY_COMMAND", "GIT_SSH_COMMAND",
+  "GIT_CONFIG_PARAMETERS", "GIT_SSH_COMMAND",
   "CLOUDSDK_PROXY_TYPE", "CLOUDSDK_PROXY_ADDRESS", "CLOUDSDK_PROXY_PORT", "CLOUDSDK_PROXY_USERNAME", "CLOUDSDK_PROXY_PASSWORD",
   "JAVA_TOOL_OPTIONS",
-  // The runtime's Linux backend adds the host's proxy ports (`wrapCommandWithSandboxLinux`).
-  ...(LINUX ? ["CLAUDE_CODE_HOST_HTTP_PROXY_PORT", "CLAUDE_CODE_HOST_SOCKS_PROXY_PORT"] : []),
+  // macOS alone needs a script for SSH through the proxy; the Linux backend adds the host's proxy ports (`wrapCommandWithSandboxLinux`).
+  ...(LINUX ? ["CLAUDE_CODE_HOST_HTTP_PROXY_PORT", "CLAUDE_CODE_HOST_SOCKS_PROXY_PORT"] : ["SRT_SSH_PROXY_COMMAND"]),
 ];
 /** The README's Environment row: variables the command has when its caller has them, or that its shell sets. */
 const MAYBE_SET: readonly string[] = ["PATH", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "SHELL", "PWD", "SHLVL", "_"];
@@ -451,7 +451,8 @@ test("in a linked worktree a confined command reads Git history: status, log, di
   writeFileSync(path.join(checkout, TRACKED), TRACKED_TEXT + "changed\n");
   const script = [
     "set -e",
-    "git status --porcelain",
+    // Of these two files alone: on Linux the runtime's mounts over missing files show as untracked while a command runs.
+    `git status --porcelain -- ${TRACKED} README`,
     "git log --format=%s",
     "git diff --stat",
     `git blame --porcelain ${TRACKED} | head -n 1 | cut -c 1-7 >/dev/null`,
