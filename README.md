@@ -34,7 +34,7 @@ Run it from a clone with `node src/cli.ts`, after `npm ci --ignore-scripts`.
 
 ### On Linux
 
-The runtime confines a command with bubblewrap: namespaces of its own for the network, the processes and the users, no capabilities, its files as mounts, and a seccomp filter that refuses Unix sockets and changes of mounts. It needs `/usr/bin/bwrap`, `/usr/bin/socat` and `/usr/bin/rg` (on Debian and Ubuntu the packages `bubblewrap`, `socat` and `ripgrep`), and the probe also `/usr/bin/ssh`, `/usr/bin/git`, `/usr/bin/curl` and `/usr/bin/python3`. Ubuntu 24.04 lets no program make a user namespace until `kernel.apparmor_restrict_unprivileged_userns` is 0. `run` exits 125 when the runtime misses, or only warns of, anything it needs.
+The runtime confines a command with bubblewrap: namespaces of its own for the network, the processes and the users, no capabilities, its files as mounts, and a seccomp filter that refuses Unix sockets and changes of mounts. It needs `/usr/bin/bwrap`, `/usr/bin/socat` and `/usr/bin/rg` (on Debian and Ubuntu the packages `bubblewrap`, `socat` and `ripgrep`), and the probe also `/usr/bin/ssh`, `/usr/bin/git`, `/usr/bin/curl` and `/usr/bin/python3`. Ubuntu 24.04's AppArmor takes the capabilities from their user namespaces until `kernel.apparmor_restrict_unprivileged_userns` is 0 and its profile for bubblewrap, where there is one (`bwrap-userns-restrict`), is unloaded; the workflow in `.github/workflows/ci.yml` does both. `run` exits 125 when the runtime misses, or only warns of, anything it needs.
 
 What differs from macOS:
 
