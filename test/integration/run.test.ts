@@ -149,7 +149,9 @@ test("a confined command's environment is the README's and holds nothing else of
   for (const name of ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"]) {
     assert.match(env.get(name) ?? "", /^http:\/\/[^@\s]+@localhost:\d+$/, name);
   }
-  assert.match(env.get("JAVA_TOOL_OPTIONS") ?? "", /^-javaagent:\S+ -Djava\.net\.preferIPv4Stack=true$/);
+  // The runtime keeps Java on IPv4 only on macOS, whose sandbox matches the proxy's address.
+  const java = LINUX ? /^-javaagent:\S+$/ : /^-javaagent:\S+ -Djava\.net\.preferIPv4Stack=true$/;
+  assert.match(env.get("JAVA_TOOL_OPTIONS") ?? "", java);
 });
 
 test("a confined command reads its checkout but no secret of the home, the other worktree, .git/worktrees or a .env", (t) => {

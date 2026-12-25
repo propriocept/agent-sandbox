@@ -40,7 +40,7 @@ What differs from macOS:
 
 - **A `.env` file is denied where the command could reach it, if it is there when the command starts.** The denies cover the checkout, the run folder, each tool folder and a linked worktree's common Git folder, not the whole disk, and the files that exist when `run` starts. A `.env` that something outside writes there while the command runs can be read. A folder with `*`, `?`, `[` or `]` in its path is refused, 125.
 - **A denied folder lists as empty** but for the way to folders given back, and a denied file shows its name. The probe's `ls` routes read the names, and `LEAK` when one shows that the configuration does not name; its `.env` files have no `ls` route.
-- **The command's environment** has no `SRT_SSH_PROXY_COMMAND`, and has `CLAUDE_CODE_HOST_HTTP_PROXY_PORT` and `CLAUDE_CODE_HOST_SOCKS_PROXY_PORT`, the ports of the runtime's proxy on the host.
+- **The command's environment** has no `SRT_SSH_PROXY_COMMAND`, no `-Djava.net.preferIPv4Stack=true` in `JAVA_TOOL_OPTIONS`, and has `CLAUDE_CODE_HOST_HTTP_PROXY_PORT` and `CLAUDE_CODE_HOST_SOCKS_PROXY_PORT`, the ports of the runtime's proxy on the host.
 - **`/tmp/claude`** can be written only when it exists.
 - **The files the runtime write-denies show in the checkout while a command runs**, those that do not exist too: it mounts an empty one over each (`.bashrc`, `.gitconfig`, `.vscode`, `.mcp.json` and the like), so `git status` in the sandbox lists them as untracked. They are gone when the command ends.
 
