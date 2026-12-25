@@ -166,8 +166,8 @@ test("a request with no command is a usage error", () => {
   );
 });
 
-test("a platform other than macOS is the launcher's failure before the request is read", () => {
-  assert.throws(() => prepare([], {}, "linux", atElsewhere), (error: unknown) => error instanceof LauncherError && error.message === "agent-sandbox runs on macOS only, not on linux");
+test("a platform other than macOS and Linux is the launcher's failure before the request is read", () => {
+  assert.throws(() => prepare([], {}, "win32", atElsewhere), (error: unknown) => error instanceof LauncherError && error.message === "agent-sandbox runs on macOS and Linux only, not on win32");
 });
 
 test("a flag is taken from the options, never from the command after --", () => {
@@ -206,7 +206,7 @@ test("split refuses an unclosed quote and a trailing backslash", () => {
   assert.throws(() => split("echo \\"), SplitError);
 });
 
-test("a run whose launcher fails with anything at all exits 125 with one line on stderr", { skip: process.platform === "darwin" ? false : "the platform check fails first elsewhere" }, async (t) => {
+test("a run whose launcher fails with anything at all exits 125 with one line on stderr", async (t) => {
   const { checkout, run } = layout();
   const errors = t.mock.method(console, "error", () => {});
   const unexpected = () => {
@@ -222,7 +222,7 @@ test("a run whose launcher fails with anything at all exits 125 with one line on
   );
 });
 
-test("a probe that fails with anything at all exits 2, never 1, with one line on stderr", { skip: process.platform === "darwin" ? false : "the platform check fails first elsewhere" }, async (t) => {
+test("a probe that fails with anything at all exits 2, never 1, with one line on stderr", async (t) => {
   const { checkout } = layout();
   const errors = t.mock.method(console, "error", () => {});
   const unexpected = () => {
@@ -238,7 +238,7 @@ test("a probe that fails with anything at all exits 2, never 1, with one line on
   );
 });
 
-test("a run whose checkout's worktree records cannot be looked at exits 125, not 1", { skip: process.platform !== "darwin" ? "the platform check fails first elsewhere" : process.getuid?.() === 0 ? "root reads any folder" : false }, async (t) => {
+test("a run whose checkout's worktree records cannot be looked at exits 125, not 1", { skip: process.getuid?.() === 0 ? "root reads any folder" : false }, async (t) => {
   const { root, checkout, run } = layout();
   const records = path.join(checkout, ".git", "worktrees");
   mkdirSync(path.join(records, "w"), { recursive: true });
