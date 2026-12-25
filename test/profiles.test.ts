@@ -3,7 +3,10 @@ import { chmodSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { builder, homeOrAbove, isFolder, linkedProblems, slotProblems, type Slots } from "../src/profiles.ts";
+import { builder as builderOn, homeOrAbove, isFolder, linkedProblems, linuxProblems, slotProblems, type Slots } from "../src/profiles.ts";
+
+/** The builder on macOS; what differs on Linux has tests of its own. */
+const builder = (slots: Slots) => builderOn(slots, "darwin");
 
 const SLOTS: Slots = {
   home: "/home/u",
@@ -196,4 +199,39 @@ test("a folder that cannot be looked at is not a folder, and no error", { skip: 
   assert.equal(isFolder(path.join(root, "missing")), false);
   writeFileSync(path.join(root, "file"), "");
   assert.equal(isFolder(path.join(root, "file")), false);
+});
+
+test("on Linux the .env denies start from each folder given back to be read, as the runtime skips one based at /", () => {
+  const { denyRead } = builderOn(LINKED, "linux").config.filesystem;
+
+  assert.deepEqual(denyRead.slice(4), [
+    "/home/u/src/app-w/**/.env",
+    "/home/u/src/app-w/**/.env.*",
+    "/tmp/run/**/.env",
+    "/tmp/run/**/.env.*",
+    "/home/u/.local/share/claude/versions/2.1/**/.env",
+    "/home/u/.local/share/claude/versions/2.1/**/.env.*",
+    "/home/u/src/app/.git/**/.env",
+    "/home/u/src/app/.git/**/.env.*",
+  ]);
+  assert.deepEqual(denyRead.slice(0, 4), builder(LINKED).config.filesystem.denyRead.slice(0, 4));
+});
+
+test("on Linux the runtime's programs are named by path, and the rest of the configuration is macOS's", () => {
+  const { config } = builderOn(SLOTS, "linux");
+  const { bwrapPath, socatPath, ripgrep, ...rest } = config;
+
+  assert.deepEqual({ bwrapPath, socatPath, ripgrep }, { bwrapPath: "/usr/bin/bwrap", socatPath: "/usr/bin/socat", ripgrep: { command: "/usr/bin/rg" } });
+  const mac = builder(SLOTS).config;
+  assert.deepEqual(rest.credentials, mac.credentials);
+  assert.deepEqual(rest.network.allowedDomains, mac.network.allowedDomains);
+  assert.deepEqual({ ...rest.filesystem, denyRead: [] }, { ...mac.filesystem, denyRead: [] });
+});
+
+test("a folder with a character of a glob in its path is refused on Linux", () => {
+  assert.deepEqual(linuxProblems(["/w/app", "/w/run-1"]), []);
+  assert.deepEqual(linuxProblems(["/w/app", "/w/a[b]", "/w/x*"]), [
+    "/w/a[b] has a character of a glob in its path, so its .env files cannot be denied on Linux",
+    "/w/x* has a character of a glob in its path, so its .env files cannot be denied on Linux",
+  ]);
 });

@@ -6,11 +6,11 @@
 //     [--tool-dir <dir>]... [--mask <NAME>]... [--env <NAME>]...
 //
 // `run` exits with the command's own code, or 125 with one line on stderr when the launcher
-// itself fails: a platform other than macOS, a $HOME other than the user's home, a bad option, a
+// itself fails: a platform other than macOS and Linux, a $HOME other than the user's home, a bad option, a
 // run folder it cannot make, a sandbox that does not start, a profile other than the one
 // `--expect-profile` names, or anything else that goes wrong before the command's code is known.
 // `probe` prints one line per route, a count and the profile binding, or with `--json` one JSON
-// object, and exits 2 when it or any of its checks could not run (a platform other than macOS, a
+// object, and exits 2 when it or any of its checks could not run (a platform other than macOS and Linux, a
 // $HOME other than the user's home, a bad option, a home deny or a fixture it cannot trust, a
 // sandbox that does not start, a throwaway folder it cannot write, a check that timed out, a
 // signal), else 1 when a route leaks, else 0.
@@ -23,7 +23,7 @@ import { commandEnv, envProblems, runFolders } from "./env.ts";
 import { homeProblem, userHome } from "./home.ts";
 import { platformProblem } from "./platform.ts";
 import { realpathLoose } from "./paths.ts";
-import { linkedProblems, PROFILES, slotProblems, type Built, type Slots } from "./profiles.ts";
+import { linkedProblems, linuxProblems, PROFILES, slotProblems, type Built, type Slots } from "./profiles.ts";
 import { jsonReport, probe, PROBE_CANNOT, probeExit, SECRET_FOLDERS, textReport, type ProbeOutcome, type ProbeRequest, type ProbeSlots } from "./probe.ts";
 import { runInherited, start, stop } from "./sandbox.ts";
 import { quoteAll } from "./shell.ts";
@@ -140,6 +140,11 @@ function readRequest(
   const secrets = SECRET_FOLDERS.flatMap((name) => [path.join(home, name), realpathLoose(path.join(home, name))]);
   const unexpressed = linkedProblems(slots, [...new Set(secrets)]);
   if (unexpressed.length > 0) throw new LauncherError(unexpressed.join("; "));
+  if (process.platform === "linux") {
+    const readable = [slots.checkout, ...(slots.runDir === undefined ? [] : [slots.runDir]), ...slots.toolDirs, ...(slots.linked === undefined ? [] : [slots.linked.commonDir])];
+    const undeniable = linuxProblems(readable);
+    if (undeniable.length > 0) throw new LauncherError(undeniable.join("; "));
+  }
   return { profile, slots, names, command: positionals, ...(expectProfile === undefined ? {} : { expectProfile }) };
 }
 

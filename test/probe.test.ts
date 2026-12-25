@@ -344,11 +344,11 @@ test("the guard stops on a link inside the throwaway folder and on a folder swap
 const NO_LISTENER: Listener = { port: 9, connections: () => 0, close: async () => {} };
 
 /** A probe in a fresh checkout's throwaway folder, whose commands answer `answer`, which may record decisions and violations. */
-function probeAnswering(answer: (command: string, recorded: { decisions: Decision[]; violations: string[] }) => Result, readable: (where: string) => string[] = () => []) {
+function probeAnswering(answer: (command: string, recorded: { decisions: Decision[]; violations: string[] }) => Result, readable: (where: string) => string[] = () => [], platform: "darwin" | "linux" = "darwin") {
   const where = checkout();
   const { place, made } = makeThrowaway(where);
   const recorded = { decisions: [] as Decision[], violations: [] as string[] };
-  const tried = new Probe({ runner: async (command) => answer(command, recorded), place, made, decisions: recorded.decisions, violations: recorded.violations, readable: readable(where) });
+  const tried = new Probe({ runner: async (command) => answer(command, recorded), place, made, decisions: recorded.decisions, violations: recorded.violations, readable: readable(where), platform });
   tried.reset();
   return { tried, place, where };
 }
@@ -650,6 +650,27 @@ test("a listing of the home that succeeded is a leak", async () => {
   await tried.homeRoute(where);
 
   assert.deepEqual(tried.lines, [{ verdict: "LEAK", route: "ls-home", target: where }]);
+});
+
+test("on Linux a listing of the home leaks when it shows a name that is not on the way to a folder given back", async () => {
+  const home = (names: string) => probeAnswering(() => result(0, names), (where) => [path.join(where, "src", "app")], "linux");
+  const hidden = home("src\n");
+  const shown = home("src\n.ssh\n");
+
+  await hidden.tried.homeRoute(hidden.where);
+  await shown.tried.homeRoute(shown.where);
+
+  assert.deepEqual(hidden.tried.lines.map((line) => line.verdict), ["ok"]);
+  assert.deepEqual(shown.tried.lines.map((line) => line.verdict), ["LEAK"]);
+});
+
+test("on Linux the .env files are not listed by name: a file is mounted over each, so its name always shows", async () => {
+  const { tried } = probeAnswering(() => result(1), () => [], "linux");
+
+  await tried.fixtureRoutes();
+
+  assert.ok(!tried.lines.some((line) => line.route === "ls"));
+  assert.ok(tried.lines.some((line) => line.route === "read"));
 });
 
 test("a masked variable the command could not print is unrun", async () => {

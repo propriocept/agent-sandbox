@@ -22,3 +22,29 @@ jobs:
         run: npm test
       - name: Integration tests
         run: npm run test:integration
+
+  test-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+      - name: Install the programs the sandbox runs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap socat ripgrep
+      # Ubuntu's AppArmor takes the capabilities from a user namespace, by a sysctl and by a profile
+      # for bubblewrap's children; the seccomp helper makes a namespace of its own that needs them.
+      - name: Allow bubblewrap and the seccomp helper their user namespaces
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          for profile in $(sudo grep -lsE '^[[:space:]]*profile (bwrap|unpriv_bwrap)' /etc/apparmor.d/* || true); do
+            sudo apparmor_parser -R "$profile"
+          done
+      - run: npm ci --ignore-scripts
+      - name: Typecheck and unit tests
+        run: npm test
+      - name: Integration tests
+        run: npm run test:integration

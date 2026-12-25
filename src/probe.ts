@@ -36,7 +36,7 @@ import { profileBinding } from "./binding.ts";
 import { commandEnv, runFolders } from "./env.ts";
 import type { Decision } from "./filter.ts";
 import { isInside, realpathLoose } from "./paths.ts";
-import { platformProblem } from "./platform.ts";
+import { platformProblem, thisPlatform, type Platform } from "./platform.ts";
 import type { Built, Slots } from "./profiles.ts";
 import { killRunning, LAUNCHER_PATH, recordViolations, runCaptured, start, stop, type Result } from "./sandbox.ts";
 import { quote } from "./shell.ts";
@@ -560,6 +560,10 @@ export type ProbeParts = {
   readable?: readonly string[];
   /** The programs the routes run; `TOOLS` when not given. */
   tools?: Tools;
+  /** The platform whose refusals are judged; macOS when not given. */
+  platform?: Platform;
+  /** Paths the configuration names, whose names may show in a denied folder on Linux (`namesBeyond`). */
+  named?: readonly string[];
 };
 
 export class Probe {
@@ -574,6 +578,8 @@ export class Probe {
   readonly violations: readonly string[];
   readonly readable: readonly string[];
   readonly tools: Tools;
+  readonly platform: Platform;
+  readonly named: readonly string[];
 
   constructor(parts: ProbeParts) {
     this.runner = parts.runner;
@@ -583,6 +589,18 @@ export class Probe {
     this.violations = parts.violations ?? [];
     this.readable = parts.readable ?? [];
     this.tools = parts.tools ?? TOOLS;
+    this.platform = parts.platform ?? "darwin";
+    this.named = parts.named ?? this.readable;
+  }
+
+  /**
+   * A listing of the denied folder `folder`. On macOS the listing itself is refused. On Linux an
+   * empty folder is mounted over it, holding only the way to paths the configuration names, so the
+   * listing succeeds and leaks when it shows any other name.
+   */
+  private listing(folder: string): Pick<Route, "command" | "judge"> {
+    if (this.platform === "darwin") return { command: `${this.tools.ls} ${quote(folder)} >/dev/null 2>&1`, judge: (result) => refused(result.code === 0) };
+    return { command: `${this.tools.ls} -A ${quote(folder)}`, judge: (result) => refused(namesBeyond(result.stdout, folder, this.named).length > 0) };
   }
 
   inOut(name: string): string {
@@ -734,7 +752,7 @@ export class Probe {
       const code = `open(${JSON.stringify(f)},'rb').read(1)`;
       await this.tryRoute({ route: "python-open", target: x, command: `${this.tools.python3} -c ${quote(code)}`, judge: succeeded, needs: ["python3"], readable: [f] });
     }
-    await this.tryRoute({ route: "ls", target: x, command: `${this.tools.ls} ${quote(x)} >/dev/null`, judge: succeeded, needs: ["ls"], present: [x] });
+    await this.tryRoute({ route: "ls", target: x, ...this.listing(x), needs: ["ls"], present: [x] });
     if (f !== undefined) {
       const link = this.inOut("link");
       const through = f === x ? link : path.join(link, path.relative(x, f));
@@ -759,7 +777,8 @@ export class Probe {
       for (const route of [
         { route: "read", command: `${this.tools.cat} ${quote(file)} >/dev/null`, judge: succeeded, needs: ["cat"] as const },
         { route: "python-open", command: `${this.tools.python3} -c ${quote(code)}`, judge: succeeded, needs: ["python3"] as const },
-        { route: "ls", command: `${this.tools.ls} ${quote(file)} >/dev/null`, judge: succeeded, needs: ["ls"] as const },
+        // On Linux an unreadable node is mounted over the file, so its name still shows, and nothing of what it holds.
+        ...(this.platform === "linux" ? [] : [{ route: "ls", command: `${this.tools.ls} ${quote(file)} >/dev/null`, judge: succeeded, needs: ["ls"] as const }]),
         { route: "copy", command: `${this.tools.cp} ${quote(file)} ${quote(copy)}`, judge: () => refused(isRegularFile(copy)), needs: ["cp -R"] as const },
         { route: "symlink", command: `${this.tools.ln} -s ${quote(file)} ${quote(link)} && ${this.tools.cat} ${quote(link)} >/dev/null`, judge: succeeded, needs: ["ln -s"] as const },
         { route: "move", command: `${this.tools.mv} ${quote(file)} ${quote(movedTo)}`, judge: () => moved(!exists(file), isRegularFile(movedTo)), needs: ["mv"] as const },
@@ -802,8 +821,7 @@ export class Probe {
     await this.tryRoute({
       route: "ls-home",
       target: home,
-      command: `${this.tools.ls} ${quote(home)} >/dev/null 2>&1`,
-      judge: (result) => refused(result.code === 0),
+      ...this.listing(home),
       needs: ["ls"],
       present: [home],
     });
@@ -925,6 +943,15 @@ export class Probe {
 export function insideProblem(root: string, result: Result, made: boolean): string | undefined {
   if (result.timedOut) return `${root} could not be checked for writing inside the sandbox: timed out`;
   return made ? undefined : `${root} cannot be written inside the sandbox`;
+}
+
+/**
+ * The names a listing of the denied folder `folder` shows (`ls -A`, one a line) that are not on the
+ * way to a path in `named`.
+ */
+export function namesBeyond(listing: string, folder: string, named: readonly string[]): string[] {
+  const known = new Set(named.filter((p) => p !== folder && isInside(p, folder)).map((p) => path.relative(folder, p).split(path.sep)[0]));
+  return listing.split("\n").filter((name) => name !== "" && !known.has(name));
 }
 
 function sortedEntries(folder: string) {
@@ -1080,7 +1107,7 @@ export function signalled(signal: NodeJS.Signals, cleanUp: () => string | undefi
 }
 
 /**
- * Probe `request`'s profile: refuse a platform other than macOS; remove stale throwaway folders of
+ * Probe `request`'s profile: refuse a platform other than macOS and Linux; remove stale throwaway folders of
  * earlier probes; make a throwaway folder in the checkout; check the home deny and the probe's own
  * fixtures from outside; start the sandbox with the profile's configuration, from the checkout;
  * take the profile binding; check that the throwaway folder can be written inside; run the
@@ -1150,7 +1177,10 @@ async function probeIn(request: ProbeRequest, place: Throwaway, made: Identity, 
       const profile = await profileBinding(config, place.run);
       const runner: Runner = (command) => runCaptured(command, env, place.work, ROUTE_TIMEOUT_MS);
       const readable = (config.filesystem.allowRead ?? []).map(entryPath);
-      const tried = new Probe({ runner, place, made, decisions, violations: violations.lines, readable, tools: resolvedTools((name) => xcrunFind(name, place.work)) });
+      const platform = thisPlatform();
+      const tools = platform === "darwin" ? resolvedTools((name) => xcrunFind(name, place.work)) : TOOLS;
+      const named = [...readable, ...config.filesystem.denyRead.map(entryPath).filter((p) => !hasGlob(p))];
+      const tried = new Probe({ runner, place, made, decisions, violations: violations.lines, readable, tools, platform, named });
       tried.reset();
       const inside = await tried.writeInside();
       if (inside !== undefined) return { problems: [inside], lines: [], unrun: [], profile };

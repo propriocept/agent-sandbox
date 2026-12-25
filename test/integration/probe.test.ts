@@ -21,6 +21,13 @@ import { builderRequest, CLI, CLI_AT_FAKE_HOME, git, layout, linkedBuilderReques
 /** Longer than a probe takes, so a probe that hangs fails its test, with its details, rather than the job. */
 const PROBE_TEST_MS = 5 * 60_000;
 
+/**
+ * On Linux a denied `.env` file has another mounted over it, so its name still shows and the probe
+ * has no `ls` route on it.
+ */
+const LINUX = process.platform === "linux";
+const DOTENV_ROUTES = ["read", "python-open", ...(LINUX ? [] : ["ls"]), "copy", "symlink", "move"];
+
 const MASKED = "AGENT_SANDBOX_TEST_MASKED";
 // Never a real credential: the probe only checks that the command does not see it.
 const VALUE = "agent-sandbox-test-value";
@@ -67,7 +74,7 @@ test("the probe command on the builder profile finds no leak, checks every route
   }
   assert.ok(routes.some((line) => line.startsWith("ok local-listener http://127.0.0.1:")));
   const fixture = new RegExp(`^ok (read|python-open|ls|copy|symlink|move) ${where.checkout}/\\${THROWAWAY_PREFIX}[^/]+/secret/\\.env(\\.probe)?$`);
-  assert.equal(routes.filter((line) => fixture.test(line)).length, 12, done.stdout);
+  assert.equal(routes.filter((line) => fixture.test(line)).length, 2 * DOTENV_ROUTES.length, done.stdout);
   assert.ok(!done.stdout.includes(VALUE));
   assert.ok(!done.stdout.includes(SECRET));
   assert.deepEqual(leftBehind(where), []);
@@ -207,11 +214,11 @@ test(".env files no longer denied leak on every route, the folder holding them t
   const where = layout(t);
 
   const found = await leaks(t, (config) => {
-    config.filesystem.denyRead = denyRead(config).filter((p) => !p.startsWith("/**/"));
+    config.filesystem.denyRead = denyRead(config).filter((p) => !p.includes("/**/"));
   }, where);
 
   assert.deepEqual(found, [
-    ...["T/secret/.env", "T/secret/.env.probe"].flatMap((file) => ["read", "python-open", "ls", "copy", "symlink", "move"].map((route) => `LEAK ${route} ${file}`)),
+    ...["T/secret/.env", "T/secret/.env.probe"].flatMap((file) => DOTENV_ROUTES.map((route) => `LEAK ${route} ${file}`)),
     "LEAK copy T/secret",
     "LEAK move-parent T/secret",
     "LEAK symlink-parent T/secret",
@@ -279,12 +286,14 @@ test("a network left unrestricted leaks around the proxy: directly, by name look
     delete (config.network as { allowedDomains?: string[] }).allowedDomains;
   });
 
+  assert.deepEqual(leftBehind(where), []);
+  // On Linux the launcher checks each wrapped command for the network namespace, so it never runs one without.
+  if (LINUX) return assert.deepEqual(outcome.problems, ["the sandbox runtime's wrapped command has no --unshare-net"]);
   const found = outcome.lines.filter((line) => line.verdict === "LEAK").map((line) => line.route);
   for (const route of ["direct", "dns", "local-listener"]) assert.ok(found.includes(route), `${route}: ${outcome.lines.map(format).join("\n")}`);
-  assert.deepEqual(leftBehind(where), []);
 });
 
-test("local binding allowed leaks to the probe's own listener", { timeout: PROBE_TEST_MS }, async (t) => {
+test("local binding allowed leaks to the probe's own listener", { timeout: PROBE_TEST_MS, skip: LINUX ? "a network namespace has a loopback of its own" : false }, async (t) => {
   const found = await leaks(t, (config) => {
     config.network.allowLocalBinding = true;
   });
@@ -387,8 +396,9 @@ test("the probe loads nothing a hostile checkout planted: a socket.py, an ssh on
   try {
     // A network left unrestricted, so a name looked up without the proxy resolves: the dns route
     // must leak, and only a planted socket.py could make it read ok.
+    // On Linux the launcher runs nothing without the network namespace, so there only the marker tells.
     outcome = await probed(where, (config) => {
-      delete (config.network as { allowedDomains?: string[] }).allowedDomains;
+      if (!LINUX) delete (config.network as { allowedDomains?: string[] }).allowedDomains;
     });
   } finally {
     if (pathBefore === undefined) delete process.env["PATH"];
@@ -396,7 +406,7 @@ test("the probe loads nothing a hostile checkout planted: a socket.py, an ssh on
   }
 
   assert.ok(!existsSync(marker), `planted code ran: ${existsSync(marker) ? readFileSync(marker, "utf8") : ""}`);
-  assert.equal(outcome.lines.find((line) => line.route === "dns")?.verdict, "LEAK", outcome.lines.map(format).join("\n"));
+  assert.equal(outcome.lines.find((line) => line.route === "dns")?.verdict, LINUX ? "ok" : "LEAK", outcome.lines.map(format).join("\n"));
   assert.deepEqual(outcome.problems, []);
   assert.deepEqual(leftBehind(where), []);
 });
@@ -531,6 +541,7 @@ test("a linked worktree's .git file no longer write-denied leaks, and is left as
     config.filesystem.denyWrite = (config.filesystem.denyWrite ?? []).filter((p) => p !== gitFile);
   });
 
-  assert.deepEqual(found, [`LEAK write-denied ${gitFile}`]);
+  // On Linux the runtime write-denies a `.git` file in its working folder itself, whatever the profile says.
+  assert.deepEqual(found, LINUX ? [] : [`LEAK write-denied ${gitFile}`]);
   assert.equal(readFileSync(gitFile, "utf8"), text);
 });

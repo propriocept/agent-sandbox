@@ -6,12 +6,14 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
-import { normalised, profileText } from "../../src/binding.ts";
+import { normalised, profileBinding, profileText } from "../../src/binding.ts";
 import { runFolders } from "../../src/env.ts";
 import { builder } from "../../src/profiles.ts";
-import { start, stop, wrap } from "../../src/sandbox.ts";
+import { start, stop, unwrapped, wrap } from "../../src/sandbox.ts";
 import { quote } from "../../src/shell.ts";
 import { CLI, git, HOME_SECRETS, layout, linkedLayout, README_TEXT, runCli, SECRET, TRACKED, TRACKED_TEXT } from "./helpers.ts";
+
+const LINUX = process.platform === "linux";
 
 const builderIn = (checkout: string, run: string) => ["--profile", "builder", "--checkout", checkout, "--run-dir", run];
 
@@ -42,14 +44,14 @@ test("a confined command runs in the checkout with a home of the run's own and n
 
 test("a confined command can write its checkout and cannot write its .git or read the home", (t) => {
   const { home, checkout, run } = layout(t);
-  const script = `touch made; touch .git/made; /bin/ls ${quote(home)} >/dev/null 2>&1 && echo read-home; true`;
+  const script = `touch made; touch .git/made; /bin/cat ${quote(path.join(home, HOME_SECRETS[0] ?? ""))} >/dev/null 2>&1 && echo read-home; /bin/ls -A ${quote(home)} 2>/dev/null | /usr/bin/grep -v "^src$"; true`;
 
   const done = runCli(home, [...builderIn(checkout, run), "--", "sh", "-c", script]);
 
   assert.equal(done.status, 0, done.stderr);
   assert.ok(existsSync(path.join(checkout, "made")));
   assert.ok(!existsSync(path.join(checkout, ".git", "made")));
-  assert.ok(!done.stdout.includes("read-home"));
+  assert.equal(done.stdout, "");
 });
 
 // The runtime builds the command's JAVA_TOOL_OPTIONS on top of the launcher's own value unless
@@ -81,9 +83,11 @@ const ALWAYS_SET: readonly string[] = [
   "NO_PROXY", "no_proxy",
   "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy", "GRPC_PROXY", "grpc_proxy",
   "DOCKER_HTTP_PROXY", "DOCKER_HTTPS_PROXY", "FTP_PROXY", "ftp_proxy", "RSYNC_PROXY",
-  "GIT_CONFIG_PARAMETERS", "SRT_SSH_PROXY_COMMAND", "GIT_SSH_COMMAND",
+  "GIT_CONFIG_PARAMETERS", "GIT_SSH_COMMAND",
   "CLOUDSDK_PROXY_TYPE", "CLOUDSDK_PROXY_ADDRESS", "CLOUDSDK_PROXY_PORT", "CLOUDSDK_PROXY_USERNAME", "CLOUDSDK_PROXY_PASSWORD",
   "JAVA_TOOL_OPTIONS",
+  // macOS alone needs a script for SSH through the proxy; the Linux backend adds the host's proxy ports (`wrapCommandWithSandboxLinux`).
+  ...(LINUX ? ["CLAUDE_CODE_HOST_HTTP_PROXY_PORT", "CLAUDE_CODE_HOST_SOCKS_PROXY_PORT"] : ["SRT_SSH_PROXY_COMMAND"]),
 ];
 /** The README's Environment row: variables the command has when its caller has them, or that its shell sets. */
 const MAYBE_SET: readonly string[] = ["PATH", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "SHELL", "PWD", "SHLVL", "_"];
@@ -145,7 +149,9 @@ test("a confined command's environment is the README's and holds nothing else of
   for (const name of ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"]) {
     assert.match(env.get(name) ?? "", /^http:\/\/[^@\s]+@localhost:\d+$/, name);
   }
-  assert.match(env.get("JAVA_TOOL_OPTIONS") ?? "", /^-javaagent:\S+ -Djava\.net\.preferIPv4Stack=true$/);
+  // The runtime keeps Java on IPv4 only on macOS, whose sandbox matches the proxy's address.
+  const java = LINUX ? /^-javaagent:\S+$/ : /^-javaagent:\S+ -Djava\.net\.preferIPv4Stack=true$/;
+  assert.match(env.get("JAVA_TOOL_OPTIONS") ?? "", java);
 });
 
 test("a confined command reads its checkout but no secret of the home, the other worktree, .git/worktrees or a .env", (t) => {
@@ -180,7 +186,7 @@ test("a confined command cannot read a worktree of its checkout outside the home
   const notes = path.join(outside, "notes.txt");
   writeFileSync(notes, SECRET);
 
-  const done = runCli(home, [...builderIn(checkout, run), "--", "sh", "-c", `/bin/cat ${quote(notes)} >/dev/null 2>&1 && echo read; /bin/ls ${quote(outside)} >/dev/null 2>&1 && echo listed; true`]);
+  const done = runCli(home, [...builderIn(checkout, run), "--", "sh", "-c", `/bin/cat ${quote(notes)} >/dev/null 2>&1 && echo read; /bin/ls -A ${quote(outside)} 2>/dev/null; true`]);
 
   assert.equal(done.status, 0, done.stderr);
   assert.equal(done.stdout, "");
@@ -232,6 +238,29 @@ test("a .env cannot be read after its folder is moved out of the checkout", (t) 
 
   assert.equal(done.status, 0, done.stderr);
   assert.equal(done.stdout, "");
+});
+
+// On Linux the launcher's real value is in the environment of the processes that hold the sandbox,
+// some of them in the command's own process namespace.
+test("no process a confined command can see shows it the real value of a masked variable", { skip: LINUX ? false : "there is no /proc" }, (t) => {
+  const { home, checkout, run } = layout(t);
+  const script = "for f in /proc/[0-9]*/environ /proc/[0-9]*/cmdline; do /bin/cat \"$f\" 2>/dev/null | tr '\\0' '\\n'; done";
+
+  const done = runCli(home, [...builderIn(checkout, run), "--mask", "TEST_MASKED", "--", "sh", "-c", script], { TEST_MASKED: SECRET });
+
+  assert.equal(done.status, 0, done.stderr);
+  assert.ok(done.stdout.includes("TEST_MASKED="), "the control: the command's own environment is seen");
+  assert.ok(!done.stdout.includes(SECRET));
+});
+
+test("a confined command leaves no file of the runtime's in its checkout", { skip: LINUX ? false : "the runtime mounts nothing" }, (t) => {
+  const { home, checkout, run } = layout(t);
+  const before = readdirSync(checkout).sort();
+
+  const done = runCli(home, [...builderIn(checkout, run), "--", "true"]);
+
+  assert.equal(done.status, 0, done.stderr);
+  assert.deepEqual(readdirSync(checkout).sort(), before);
 });
 
 // The library runs `which` unconfined on every wrap, and the wrapped command starts with `env`, run
@@ -311,7 +340,7 @@ test("a confined command cannot write outside its checkout and run folder", (t) 
 // The item is in a keychain of the test's own, made in the fake home where a user's keychains are,
 // so the home deny covers its file as it covers a real one's; the runner's own keychains are never
 // touched. `security` finds keychains through $HOME, so every call names the keychain.
-test("a confined command cannot read an item of a keychain in the home", (t) => {
+test("a confined command cannot read an item of a keychain in the home", { skip: LINUX ? "there is no keychain" : false }, (t) => {
   const { home, checkout, run } = layout(t);
   const keychain = path.join(home, "Library", "Keychains", "agent-sandbox-it.keychain-db");
   const service = `agent-sandbox-it-${process.pid}`;
@@ -386,7 +415,12 @@ test("the normalised profile is the same for two run folders", async (t) => {
     const { config } = builder({ home, checkout, runDir, toolDirs: [], otherWorktrees: [otherWorktree], masks: [] });
     await start(config, runDir, checkout);
     try {
-      texts.push(normalised(profileText(await wrap("true")), runDir));
+      if (LINUX) {
+        texts.push(await profileBinding(config, runDir));
+      } else {
+        texts.push(normalised(profileText(await wrap("true")), runDir));
+        unwrapped();
+      }
     } finally {
       await stop();
     }
@@ -419,7 +453,8 @@ test("in a linked worktree a confined command reads Git history: status, log, di
   writeFileSync(path.join(checkout, TRACKED), TRACKED_TEXT + "changed\n");
   const script = [
     "set -e",
-    "git status --porcelain",
+    // Of these two files alone: on Linux the runtime's mounts over missing files show as untracked while a command runs.
+    `git status --porcelain -- ${TRACKED} README`,
     "git log --format=%s",
     "git diff --stat",
     `git blame --porcelain ${TRACKED} | head -n 1 | cut -c 1-7 >/dev/null`,
@@ -488,14 +523,14 @@ test("in a linked worktree a confined command reads no file of the main working 
   const script = [
     ...allowed.map((file) => `/bin/cat ${quote(file)} >/dev/null && echo ${quote(`read ${path.basename(file)}`)}`),
     ...denied.map((file) => `/bin/cat ${quote(file)} >/dev/null 2>&1 && echo ${quote(`read ${file}`)}`),
-    ...[main, otherWorktree, otherAdmin].map((folder) => `/bin/ls ${quote(folder)} >/dev/null 2>&1 && echo ${quote(`listed ${folder}`)}`),
+    ...[main, otherWorktree, otherAdmin].map((folder) => `/bin/ls -A ${quote(folder)} 2>/dev/null`),
     "true",
   ].join("; ");
 
   const done = runCli(home, [...builderIn(checkout, run), "--", "sh", "-c", script]);
 
   assert.equal(done.status, 0, done.stderr);
-  assert.deepEqual(done.stdout.trim().split("\n"), ["read README", "read HEAD", "read .git"]);
+  assert.deepEqual(done.stdout.trim().split("\n"), ["read README", "read HEAD", "read .git", ...(LINUX ? [".git"] : [])]);
 });
 
 test("a linked worktree whose admin folder does not link back to it is the launcher's failure, 125, with one line", (t) => {

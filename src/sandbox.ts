@@ -5,6 +5,9 @@ import { spawn } from "node:child_process";
 import { constants } from "node:os";
 import { SandboxManager, type SandboxRuntimeConfig } from "@anthropic-ai/sandbox-runtime";
 import { runFolders } from "./env.ts";
+import { isolation } from "./linux.ts";
+import { thisPlatform, type Platform } from "./platform.ts";
+import { LINUX_PROGRAMS } from "./profiles.ts";
 
 /** A command's exit code and output; `timedOut` when it was killed for running too long, whatever its code. */
 export type Result = { code: number; stdout: string; stderr: string; timedOut: boolean };
@@ -60,7 +63,7 @@ export function launcherEnv(runDir: string): Record<string, string> {
   return { PATH: LAUNCHER_PATH, CLAUDE_CODE_TMPDIR: runFolders(runDir).tmp };
 }
 
-/** The shell the library runs the command with inside `sandbox-exec`, by path. */
+/** The shell the library runs the command with inside the sandbox, by path. */
 export const COMMAND_SHELL = "/bin/bash";
 
 /** The shell that runs the wrapped command, outside the sandbox, by path. */
@@ -76,9 +79,41 @@ export function absoluteEnv(wrapped: string): string {
   return `/usr/bin/env ${wrapped.slice("env ".length)}`;
 }
 
-/** `command` wrapped to run confined, with every program outside the sandbox named by path. */
-export async function wrap(command: string): Promise<string> {
-  return absoluteEnv(await SandboxManager.wrapWithSandbox(command, COMMAND_SHELL));
+/**
+ * A command `wrapWithSandbox()` returned on Linux, checked rather than trusted: it runs bubblewrap
+ * by path, directly or through the `/bin/sh` line the library writes for a long profile, and with
+ * every isolation the profile relies on (`isolation`), which the library leaves out with no more
+ * than a debug line when a part of it is missing.
+ */
+export function checkedBwrap(wrapped: string): string {
+  if (!wrapped.startsWith(`${LINUX_PROGRAMS.bwrap} `) && !wrapped.startsWith("/bin/sh -c ")) {
+    throw new Error(`the sandbox runtime's wrapped command does not run ${LINUX_PROGRAMS.bwrap}`);
+  }
+  isolation(wrapped);
+  return wrapped;
+}
+
+/**
+ * `command` wrapped to run confined, with every program outside the sandbox named by path. Each
+ * wrap is followed by one `unwrapped`, once its command has ended or will not be run.
+ */
+export async function wrap(command: string, platform: Platform = thisPlatform()): Promise<string> {
+  const wrapped = await SandboxManager.wrapWithSandbox(command, COMMAND_SHELL);
+  if (platform === "darwin") return absoluteEnv(wrapped);
+  try {
+    return checkedBwrap(wrapped);
+  } catch (error) {
+    unwrapped();
+    throw error;
+  }
+}
+
+/**
+ * Remove what the runtime made on the disk for a wrapped command: on Linux, the empty files and
+ * folders it mounts its denies of missing paths on. Nothing on macOS.
+ */
+export function unwrapped(): void {
+  SandboxManager.cleanupAfterCommand();
 }
 
 /**
@@ -89,12 +124,20 @@ export async function wrap(command: string): Promise<string> {
  * beneath it), so this process works from `checkout` until `stop`: the denies then cover the
  * command's own tree, whoever started the launcher where, and a probe and a run of the same
  * checkout get the same profile.
+ *
+ * On Linux it refuses to start when the runtime warns of anything it needs: a missing part only
+ * weakens the sandbox there (no seccomp helper, so a command may open the machine's Unix sockets).
  */
 export async function start(config: SandboxRuntimeConfig, runDir: string, checkout: string): Promise<void> {
   startedFrom ??= process.cwd();
   envBefore ??= setEnv(process.env, launcherEnv(runDir));
   process.chdir(checkout);
   await SandboxManager.initialize(config);
+  if (thisPlatform() === "linux") {
+    const { errors, warnings } = SandboxManager.checkDependencies();
+    const missing = [...errors, ...warnings];
+    if (missing.length > 0) throw new Error(missing.join("; "));
+  }
 }
 
 /**
@@ -184,6 +227,7 @@ export async function runCaptured(command: string, env: Record<string, string>, 
       clearTimeout(timer);
       clearTimeout(grace);
       if (pid !== undefined) running.delete(pid);
+      unwrapped();
       resolve(result);
     };
     const timer = setTimeout(() => {

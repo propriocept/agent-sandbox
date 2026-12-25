@@ -7,10 +7,18 @@
 // runtime writes its TLS-terminating CA to for each start (`srt-ca-XXXXXX`, a read allow of two
 // files), and the run folder, which the probe makes for itself. The launcher's working folder, from which the library derives some denies,
 // is the checkout for both `run` and `probe` (`start` in `sandbox.ts`), so it is not normalised.
+//
+// On Linux the text is not the policy alone: the library turns it into mounts of the files that
+// exist when a command is wrapped, each `.env` file among them, so two wraps of one profile differ
+// with the disk. There the hash is taken from the configuration, from which the library derives
+// the mounts, and from the isolation each wrapped command has (`isolation`): the namespaces, the
+// capabilities and the seccomp helper.
 
 import { createHash } from "node:crypto";
 import type { SandboxRuntimeConfig } from "@anthropic-ai/sandbox-runtime";
-import { wrap } from "./sandbox.ts";
+import { isolation } from "./linux.ts";
+import { thisPlatform } from "./platform.ts";
+import { unwrapped, wrap } from "./sandbox.ts";
 import { split } from "./shell.ts";
 
 const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
@@ -62,7 +70,12 @@ export function bindingOf(profile: string, config: SandboxRuntimeConfig, runDir:
 
 /** The binding of the sandbox this process started with `config`, whose run folder is `runDir`; wrapped as every command is (`wrap`). */
 export async function profileBinding(config: SandboxRuntimeConfig, runDir: string): Promise<string> {
-  return bindingOf(profileText(await wrap("true")), config, runDir);
+  const wrapped = await wrap("true");
+  try {
+    return bindingOf(thisPlatform() === "linux" ? isolation(wrapped) : profileText(wrapped), config, runDir);
+  } finally {
+    unwrapped();
+  }
 }
 
 export const BINDING = /^sha256:[0-9a-f]{64}$/;

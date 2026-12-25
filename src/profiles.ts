@@ -8,6 +8,7 @@ import path from "node:path";
 import type { SandboxRuntimeConfig } from "@anthropic-ai/sandbox-runtime";
 import { GITHUB_READ_HOSTS, githubReadOnly, type Decision } from "./filter.ts";
 import { isInside } from "./paths.ts";
+import { thisPlatform, type Platform } from "./platform.ts";
 import type { Linked } from "./worktrees.ts";
 
 /** The model's API: the one host a masked credential is sent to. */
@@ -31,6 +32,31 @@ export type Slots = {
   masks: readonly string[];
 };
 
+/**
+ * The programs the runtime's Linux backend runs outside the sandbox, by path, so that no `PATH`
+ * can swap one: bubblewrap itself, the relays to its proxy and the search for its own write denies.
+ */
+export const LINUX_PROGRAMS = { bwrap: "/usr/bin/bwrap", socat: "/usr/bin/socat", rg: "/usr/bin/rg" } as const;
+
+/** The names of the files denied wherever they are. */
+const DOTENV_GLOBS: readonly string[] = [".env", ".env.*"];
+
+/**
+ * The denies of `.env` files by name. On macOS anywhere, not only in the checkout: a folder of the
+ * checkout holding a .env can be moved to any folder the command may write, and the file, keeping
+ * its name, must stay denied there. A glob based at / also leaves the profile the same wherever the
+ * run folder is.
+ *
+ * On Linux the runtime skips a glob with a wildcard in its first component, which would deny
+ * nothing, and expands the others to the files that exist when the command is wrapped (its README,
+ * "Linux"). So there is one per folder given back to be read. Each found file is a mount over that
+ * file, which moves with a folder above it.
+ */
+function dotenvDenies(platform: Platform, folders: readonly string[]): string[] {
+  const bases = platform === "linux" ? folders : [""];
+  return bases.flatMap((base) => DOTENV_GLOBS.map((name) => `${base}/**/${name}`));
+}
+
 export type Built = { config: SandboxRuntimeConfig; decisions: Decision[] };
 
 /**
@@ -47,10 +73,11 @@ export type Built = { config: SandboxRuntimeConfig; decisions: Decision[] };
  * main working tree is denied, its `.git` given back, and the other admin folders inside it
  * denied again. `linkedProblems` refuses the layouts that order cannot express.
  */
-export function builder(slots: Slots): Built {
+export function builder(slots: Slots, platform: Platform = thisPlatform()): Built {
   const { checkout, runDir, linked } = slots;
   const gitDir = path.join(checkout, ".git");
   const { filter, decisions } = githubReadOnly();
+  const readable = [checkout, runDir, ...slots.toolDirs, ...(linked === undefined ? [] : [linked.commonDir])];
   const config: SandboxRuntimeConfig = {
     network: {
       allowedDomains: [MODEL_API, ...PYPI_HOSTS, ...GITHUB_READ_HOSTS],
@@ -71,19 +98,20 @@ export function builder(slots: Slots): Built {
         // A plain checkout's records of its worktrees; a linked one's main working tree and the
         // other worktrees' admin folders.
         ...(linked === undefined ? [path.join(gitDir, "worktrees")] : [linked.mainWorktree, ...linked.otherAdminDirs]),
-        // Anywhere, not only in the checkout: a folder of the checkout holding a .env can be moved
-        // to any folder the command may write, and the file, keeping its name, must stay denied
-        // there. A glob based at / also leaves the profile the same wherever the run folder is.
-        "/**/.env",
-        "/**/.env.*",
+        ...dotenvDenies(platform, readable),
       ],
-      allowRead: [checkout, runDir, ...slots.toolDirs, ...(linked === undefined ? [] : [linked.commonDir])],
+      allowRead: readable,
       allowWrite: [checkout, runDir],
       // A linked worktree's `.git` file names its Git data: rewritten, it would point Git outside
       // the sandbox at hooks and configuration the command wrote.
       denyWrite: linked === undefined ? [gitDir] : [gitDir, linked.commonDir],
     },
   };
+  if (platform === "linux") {
+    config.bwrapPath = LINUX_PROGRAMS.bwrap;
+    config.socatPath = LINUX_PROGRAMS.socat;
+    config.ripgrep = { command: LINUX_PROGRAMS.rg };
+  }
   config.credentials = {
     envVars: [
       // The runtime builds the command's JAVA_TOOL_OPTIONS (its proxy agent, so Java tools use the
@@ -130,6 +158,15 @@ export function slotProblems(slots: Omit<Slots, "runDir"> & { runDir?: string })
     if (!isFolder(git) && !isFile(git)) problems.push(`--checkout ${slots.checkout} has no .git folder or file`);
   }
   return problems;
+}
+
+/**
+ * Why Linux cannot deny the `.env` files of these folders; empty when it can. There the denies are
+ * globs that start with the folder's own path, so a `*`, `?`, `[` or `]` in it would be read as a pattern
+ * and the deny would match other files, or none.
+ */
+export function linuxProblems(folders: readonly string[]): string[] {
+  return folders.filter((folder) => /[*?[\]]/.test(folder)).map((folder) => `${folder} has a character of a glob in its path, so its .env files cannot be denied on Linux`);
 }
 
 /** Whether `file` is a regular file, not following a link; false when it cannot be read. */
