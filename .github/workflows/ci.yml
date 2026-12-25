@@ -48,3 +48,28 @@ jobs:
         run: npm test
       - name: Integration tests
         run: npm run test:integration
+
+  # A release is a tag on main (README): the tag of package.json's version, made once, after both
+  # test jobs passed on that commit. A tag that is there is never moved.
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [test, test-linux]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Tag the version in package.json, unless it is tagged
+        run: |
+          tag="v$(jq -er .version package.json)"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "$tag is no release" >&2; exit 1; }
+          if [ -n "$(git ls-remote origin "refs/tags/$tag")" ]; then
+            echo "$tag is there already"
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git tag -a "$tag" -m "agent-sandbox $tag: $(git log -1 --format=%s)"
+          git push origin "refs/tags/$tag"
+          echo "tagged $(git rev-parse HEAD) as $tag"

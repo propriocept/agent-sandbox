@@ -1,6 +1,6 @@
 {
   "name": "agent-sandbox",
-  "version": "0.0.0",
+  "version": "0.3.0",
   "private": true,
   "description": "Confine an agent's command with the Anthropic sandbox runtime: a named profile, read-only GitHub, and a probe of the routes out.",
   "license": "MIT",
